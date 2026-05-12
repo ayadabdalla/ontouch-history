@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ontouch"
+version = "0.1.0"
+description = "A description of my package"
+authors = [{ name = "Abdullah Ayad", email = "abdalla.ayad@utn.de" }]
+readme = "README.md"
+license = { text = "MIT" }  # Or your license
+dependencies = []
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"
+markers = [
+    "hardware: requires physical hardware (camera, sensor, robot) — skipped in CI",
+    "slow: requires ML model inference (SAM, ICP, feature matching) — skipped in CI",
+]

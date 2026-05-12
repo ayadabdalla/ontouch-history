@@ -1,0 +1,57 @@
+FROM nvidia/cuda:12.6.0-devel-ubuntu24.04
+
+ARG USERNAME=vscode
+ARG USER_UID=1000
+ARG USER_GID=$USER_UID
+
+ARG DEBIAN_FRONTEND=noninteractive
+ENV TZ=Etc/UTC
+
+# Rename ubuntu → vscode user
+RUN usermod -l $USERNAME ubuntu \
+    && groupmod -n $USERNAME ubuntu \
+    && usermod -d /home/$USERNAME -m $USERNAME \
+    && apt-get update \
+    && apt-get install -y sudo \
+    && echo $USERNAME ALL=\(root\) NOPASSWD:ALL > /etc/sudoers.d/$USERNAME \
+    && chmod 0440 /etc/sudoers.d/$USERNAME
+
+RUN apt-get install -y tzdata
+RUN apt-get install -y software-properties-common
+RUN add-apt-repository ppa:deadsnakes/ppa
+RUN apt-get update && apt-get install -y \
+    python3.12 python3.12-venv python3.12-dev python3-pip \
+    curl git cmake \
+    liblz4-dev \
+    libgl1-mesa-dev libglib2.0-0 \
+    libsm6 libxrender1 libxext6 \
+    libosmesa6-dev libgomp1
+
+# Create venv in /opt so it isn't shadowed by the workspace bind-mount
+RUN python3.12 -m venv /opt/ontouch \
+    && /opt/ontouch/bin/python -m ensurepip --upgrade \
+    && /opt/ontouch/bin/pip install --upgrade pip setuptools wheel
+
+ENV VIRTUAL_ENV=/opt/ontouch
+ENV PATH="/opt/ontouch/bin:$PATH"
+
+# Copy requirements first to maximise layer cache hits
+COPY venv_requirements.txt /ontouch/venv_requirements.txt
+
+# Accept GitHub SSH host key
+RUN mkdir -p /root/.ssh && ssh-keyscan github.com >> /root/.ssh/known_hosts
+
+# Install numpy first — needed as a build-time dep by several packages
+RUN pip install numpy==1.26.0
+
+# Install all requirements; the ontouch package itself is installed from source below.
+# Private SSH repos (co-tracker, digit-interface, phantom-touch, sparsh) require --mount=type=ssh.
+RUN --mount=type=ssh bash -c \
+    'grep -v "^ontouch==" /ontouch/venv_requirements.txt \
+     | pip install -r /dev/stdin'
+
+# Copy source last so pip layers above stay cached on code-only changes
+COPY . /ontouch
+RUN pip install -e /ontouch
+
+USER $USERNAME

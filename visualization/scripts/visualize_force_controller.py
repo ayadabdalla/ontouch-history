@@ -1,0 +1,229 @@
+import os
+import cv2
+import numpy as np
+from omegaconf import OmegaConf
+
+# utilities
+def load_images_from_folder(folder):
+    images = []
+    for filename in sorted(os.listdir(folder)):
+        img_path = os.path.join(folder, filename)
+        if os.path.isfile(img_path):
+            img = cv2.imread(img_path)
+            if img is not None:
+                images.append(img)
+    return images
+
+def highlight_differences(ref_img, img):
+    # Convert to grayscale (better for difference detection)
+    gray_ref = cv2.cvtColor(ref_img, cv2.COLOR_BGR2GRAY)
+    gray_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    
+    diff = cv2.absdiff(gray_ref, gray_img)
+    
+    # Enhance differences (scale up to make subtle changes visible)
+    diff_enhanced = cv2.convertScaleAbs(diff, alpha=40.0, beta=0)
+    thresh = diff_enhanced.copy()
+    
+    # Create a red mask where differences are detected
+    red_mask = np.zeros_like(img)
+    red_mask[thresh > 5] = (0, 0, 255)  # Set differing pixels to red
+    
+    # Blend the red mask with the original image
+    result = cv2.addWeighted(img, 0.7, red_mask, 0.3, 0)
+    
+    return result, thresh
+
+def add_label(img, text, position=(10, 30)):
+    """Add text label to image"""
+    labeled_img = img.copy()
+    cv2.putText(labeled_img, text, position, cv2.FONT_HERSHEY_SIMPLEX, 
+                0.8, (255, 255, 255), 2, cv2.LINE_AA)
+    # Add black outline for better visibility
+    cv2.putText(labeled_img, text, position, cv2.FONT_HERSHEY_SIMPLEX, 
+                0.8, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(labeled_img, text, position, cv2.FONT_HERSHEY_SIMPLEX, 
+                0.8, (255, 255, 255), 2, cv2.LINE_AA)
+    return labeled_img
+
+def resize_to_target(img, target_width, target_height):
+    """Resize image to target dimensions while maintaining aspect ratio"""
+    h, w = img.shape[:2]
+    
+    # Calculate scaling factor to fit within target dimensions
+    scale = min(target_width / w, target_height / h)
+    new_w = int(w * scale)
+    new_h = int(h * scale)
+    
+    # Resize image
+    resized = cv2.resize(img, (new_w, new_h))
+    
+    # Create canvas with target size and center the image
+    canvas = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    y_offset = (target_height - new_h) // 2
+    x_offset = (target_width - new_w) // 2
+    canvas[y_offset:y_offset + new_h, x_offset:x_offset + new_w] = resized
+    
+    return canvas
+
+def combine_images_grid(images, labels, grid_cols=3):
+    """Combine images in a grid layout with labels"""
+    if len(images) != len(labels):
+        raise ValueError("Number of images must match number of labels")
+    
+    # Calculate grid dimensions
+    grid_rows = (len(images) + grid_cols - 1) // grid_cols
+    
+    # Target size for each cell
+    cell_width = 400
+    cell_height = 300
+    
+    # Resize all images and add labels
+    processed_images = []
+    for img, label in zip(images, labels):
+
+        # Handle grayscale images
+        if img is None:
+            img = np.zeros((cell_height, cell_width, 3), dtype=np.uint8)
+        if len(img.shape) == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        elif len(img.shape) == 4:
+            # stack the two images side by side
+            img = np.hstack(img)
+        
+        # Resize to fit cell
+        resized = resize_to_target(img, cell_width, cell_height)
+        
+        # Add label
+        labeled = add_label(resized, label)
+        processed_images.append(labeled)
+    
+    # Fill remaining cells with black images if needed
+    while len(processed_images) < grid_rows * grid_cols:
+        blank = np.zeros((cell_height, cell_width, 3), dtype=np.uint8)
+        processed_images.append(blank)
+    
+    # Combine into grid
+    grid_rows_list = []
+    for r in range(grid_rows):
+        row_images = processed_images[r * grid_cols:(r + 1) * grid_cols]
+        row = np.hstack(row_images)
+        grid_rows_list.append(row)
+    
+    combined = np.vstack(grid_rows_list)
+    return combined
+
+if __name__ == "__main__":
+    cfg = OmegaConf.load("conf/data_visualizer.yaml")
+    unextracted_experiment_path = cfg.unextracted_base
+
+    data = np.load(unextracted_experiment_path, allow_pickle=True)
+
+    # remove all keys except for the cameras and the digits
+
+    data_keys = list(data.keys())
+    print(f"Available data sources: {data_keys}")
+    
+    # data_keys = [k for k in data_keys if any(s in k for s in ['color', 'digit', 'sparsh'])]
+    data_keys = [k for k in data_keys if any(s in k for s in ['sparsh'])]
+    print(f"Filtered data sources: {data_keys}")
+    
+    data = {k: data[k] for k in data_keys}
+
+    # print all the keys and their shapes
+    for k in data_keys:
+        print(f"Source '{k}' has {len(data[k])} frames with shape {data[k][0].shape if len(data[k]) > 0 else 'N/A'}")
+    # cap the longer sequences to the length of the shortest one, starting from the index 275
+    min_length = min(len(imgs) for imgs in data.values())
+    print(f"Minimum sequence length across sources: {min_length}")
+    for k in data_keys:
+        if k != "sparsh_tactile_images":
+            data[k] = data[k][153:153+min_length]      
+        print(f"Source '{k}' has {len(data[k])} frames after truncation.")
+
+
+    # Use first available source to determine number of frames
+    num_frames = data[data_keys[0]].shape[0] if data_keys else 0
+    print(f"Total frames available: {num_frames}")
+    
+    # Reference frame index
+    ref_idx = 0
+    
+    # Create reference images display
+    ref_images = []
+    ref_labels = []
+    
+    for source_name, images in data.items():
+        if len(images) > ref_idx:
+            img = images[ref_idx]
+            if source_name == 'rgb_color':
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            ref_images.append(img)
+            ref_labels.append(f"Ref: {source_name.replace('_', ' ').title()}")
+    
+    # Show reference images
+    print(f"\nDisplaying reference images (frame {ref_idx})")
+
+    ref_combined = combine_images_grid(ref_images, ref_labels, grid_cols=3)
+    cv2.imshow('Reference Images', ref_combined)
+    cv2.waitKey(1000)  # Show for 1 second
+    
+    # Iterate through all frames
+    start_frame = 1
+    for i in range(start_frame, num_frames):
+        print(f"\nProcessing frame {i}...")
+        
+        display_images = []
+        display_labels = []
+        
+        # Collect all available images for current frame
+        for source_name, images in data.items():
+            if len(images) > i:
+                img = images[i].copy()
+                
+                # Special handling for RGB color images
+                if source_name == 'rgb_color':
+                    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                
+                # Optional: Add difference highlighting for digit sensors
+                # if source_name in ['digit_right', 'digit_left'] and len(images) > ref_idx:
+                #     ref_img = images[ref_idx]
+                #     img, _ = highlight_differences(ref_img, img)
+                
+                display_images.append(img)
+                display_labels.append(f"{source_name.replace('_', ' ').title()} - Frame {i}")
+        
+        if not display_images:
+            print(f"No images available for frame {i}")
+            continue
+        
+        # Determine grid layout based on number of images
+        num_images = len(display_images)
+        if num_images <= 3:
+            grid_cols = num_images
+        elif num_images <= 6:
+            grid_cols = 3
+        else:
+            grid_cols = 4
+        
+        # Combine all images into one display
+        combined_display = combine_images_grid(display_images, display_labels, grid_cols=grid_cols)
+        
+        # Show combined display
+        cv2.imshow('Multi-Source Optical Touch Sensing Visualization', combined_display)
+        
+        # Wait for key press (0 = wait indefinitely, any positive number = wait that many ms)
+        key = cv2.waitKey(0)
+        
+        # Press 'q' to quit
+        if key == ord('q'):
+            print("Quitting...")
+            break
+        # Press 's' to save current frame
+        elif key == ord('s'):
+            output_path = f'frame_{i}_combined.png'
+            cv2.imwrite(output_path, combined_display)
+            print(f"Saved frame to {output_path}")
+    
+    cv2.destroyAllWindows()
+    print("\nVisualization complete!")

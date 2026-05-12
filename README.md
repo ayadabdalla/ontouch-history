@@ -1,0 +1,317 @@
+# OnTouch
+
+**OnTouch** is a touch-first robotics research framework for tactile sensing and perception in manipulation. Vision and 3D perception are supporting infrastructure — independently reusable but subordinate to tactile experiments.
+
+> If you find this code useful, a mention or citation is appreciated.
+
+---
+
+## Architecture
+
+```
+core/               Math primitives — transforms, geometry, pointcloud, image
+touch/              PRIMARY DOMAIN — tactile sensor ABCs and implementations
+hardware/           Raw device I/O — cameras, robot, gripper
+perception/         Segmentation, 3D pose/reconstruction, feature matching
+pipeline/           Stage ABC + Pipeline engine (Pipes-and-Filters) + concrete stages
+collection/         Experiment orchestration and data collection scripts
+evaluation/         Tactile experiment evaluation scripts
+config/             ComponentRegistry — YAML key → class mapping
+visualization/      Display-only utilities
+tests/              pytest suite mirroring module structure
+```
+
+**Dependency direction (never reversed):**
+```
+touch/ ←→ hardware/cameras/
+    ↑               ↑
+perception/     hardware/
+    ↑               ↑
+  core/           core/
+```
+
+---
+
+## Installation
+
+Docker is the supported installation path. A GPU-enabled image is provided via `Dockerfile.ontouch` (CUDA 12.6, Ubuntu 24.04, Python 3.12). All dependencies — including private SSH repos — are installed into an isolated venv at `/opt/ontouch` at build time.
+
+**Prerequisites:** Docker with BuildKit, NVIDIA container toolkit, and an SSH key with access to the private dependency repos (co-tracker, digit-interface, sparsh).
+
+```bash
+git clone --recurse-submodules git@github.com:ayadabdalla/ontouch.git
+cd ontouch
+```
+
+**Build:**
+
+```bash
+DOCKER_BUILDKIT=1 docker build \
+  --ssh default \
+  -t ontouch \
+  -f Dockerfile.ontouch .
+```
+
+**Run (with GPU and camera/sensor access):**
+
+```bash
+docker run --rm -it \
+  --gpus all \
+  --privileged \
+  --group-add render \
+  -v $(pwd):/ontouch \
+  -v /dev:/dev \
+  ontouch bash
+```
+
+The source tree is bind-mounted at `/ontouch` so edits on the host are reflected immediately inside the container. The venv at `/opt/ontouch` is separate from the bind-mount and is never shadowed.
+
+**Orbbec depth engine requires GPU render access** — pass `--group-add render` so the container can access `/dev/dri/renderD128`. Without it you get `retCode204 / Depth engine create and initialize failed`.
+
+`.dockerignore` excludes Python caches, virtual envs, data directories (`data/`, `runs/`), model weights, and recordings — mount large assets at runtime rather than baking them into the image.
+
+### CPU devcontainer (VS Code)
+
+A CPU-only image (`Dockerfile.ontouch.cpu`) is provided for development without a GPU. Open the repo in VS Code and choose **Reopen in Container** — the devcontainer config in `.devcontainer/devcontainer.json` handles everything.
+
+The devcontainer uses named Docker volumes so that `pip install` and VS Code extensions persist across container rebuilds:
+
+- `ontouch-venv` → `/opt/ontouch` (the Python venv)
+- `ontouch-vscode-server` → `~/.vscode-server` (VS Code extensions)
+
+**When you change `requirements-cpu.txt` and rebuild the image**, the named volume still holds the old venv. Reset it before rebuilding so Docker re-seeds it from the new image:
+
+```bash
+# Run on the host, not inside the container
+DOCKER_BUILDKIT=1 docker build --ssh default -t ontouch-cpu -f Dockerfile.ontouch.cpu . \
+  && docker volume rm ontouch-venv
+```
+
+Then rebuild the container in VS Code (**Dev Containers: Rebuild Container**).
+
+---
+
+## Key Interfaces
+
+### Tactile Sensor — `touch/base.py`
+
+```python
+from touch.base import TactileSensorInterface
+from touch.real.digit import DigitSensor
+from touch.preprocessing.optical.background import BackgroundSubtraction
+
+sensor = DigitSensor(serial="YOUR_SERIAL", preprocessing=BackgroundSubtraction())
+sensor.connect()
+frame = sensor.get_frame()   # preprocessed numpy frame
+sensor.disconnect()
+```
+
+Preprocessing is injected at construction — never subclass to add it.
+
+### Remote DIGIT Sensor — `touch/real/digit_rpc_client.py`
+
+When the DIGIT is physically connected to a different machine, use `RemoteDigitSensor` as a drop-in replacement. It satisfies `TactileSensorInterface` exactly — callers never branch on local vs. remote.
+
+**On the sensor machine** — run the RPC server:
+
+```bash
+python touch/real/scripts/digit_rpc_server.py --serial D12345 --port 9100
+```
+
+**On the client machine:**
+
+```python
+from touch.real.digit_rpc_client import RemoteDigitSensor
+
+sensor = RemoteDigitSensor(host="192.168.1.10", port=9100)
+sensor.connect()
+frame = sensor.get_frame()   # np.ndarray — identical to local DigitSensor
+sensor.disconnect()
+```
+
+Or via the registry:
+
+```python
+sensor = registry.build("sensor.digit.remote", host="192.168.1.10")
+```
+
+### Camera — `hardware/cameras/base.py`
+
+```python
+from hardware.cameras.orbbec import OrbbecCamera
+
+cam = OrbbecCamera()
+cam.initialize_stream()
+color, depth, depth_scale = cam.get_aligned_rgbd()
+intrinsics = cam.get_intrinsics()   # .fx, .fy, .ppx, .ppy
+cam.stop_stream()
+```
+
+### Segmentation — `perception/segmentation/`
+
+```python
+from perception.segmentation.sam2 import SAM2Segmentator
+
+seg = SAM2Segmentator()
+seg.initialize(first_frame, point=[[cx, cy]], label=[1])
+mask = seg.update(next_frame)   # binary [H, W]
+```
+
+### 3D Pose Tracking — `perception/threed/`
+
+```python
+from perception.threed.rgbd_object_pose_estimator import RGBDObjectPoseEstimator
+
+estimator = RGBDObjectPoseEstimator(mesh_path="object.obj", intrinsics=intrinsics)
+result = estimator.update(color=color, mask=mask, depth=depth)
+pose_4x4 = result.pose_matrix   # camera frame
+```
+
+### Feature Matching — `perception/feature_matching/`
+
+```python
+from perception.feature_matching.roma import RoMaMatcher
+
+matcher = RoMaMatcher()
+matches = matcher.match(img0, img1)   # [N, 4] float32 — (x0,y0,x1,y1)
+```
+
+### Pipeline — `pipeline/`
+
+```python
+from pipeline import Pipeline, PipelineContext
+from pipeline.stages import CaptureStage, SegmentStage, PoseStage, LogStage
+
+pipeline = (
+    Pipeline()
+    .add(CaptureStage(camera=cam))
+    .add(SegmentStage(segmenter=seg))
+    .add(PoseStage(estimator=estimator))
+    .add(LogStage())
+)
+
+pipeline.run(target_fps=30, duration_sec=60)
+```
+
+Stages communicate only via `PipelineContext` — never directly. Raise `StageSkip` inside `process()` to skip a frame without stopping the pipeline.
+
+### ComponentRegistry — `config/`
+
+```python
+from config import registry
+
+cam = registry.build("camera.orbbec")
+seg = registry.build("seg.sam2")
+tracker = registry.build("track.icp", mesh_path="object.obj")
+```
+
+Pre-registered keys: `camera.orbbec`, `camera.realsense`, `sensor.digit`, `sensor.digit.remote`, `seg.sam2`, `seg.sam3`, `recon.icp`, `recon.sam3d`, `track.icp`, `match.roma`, `match.cotracker`, `prep.bg_sub`, `prep.normalize`, `prep.deformation`, `prep.force_cal`, `prep.field_norm`.
+
+---
+
+## Hardware Setup
+
+### Robot server
+
+Configure `hardware/robot/config/robot_config.yaml`:
+
+```yaml
+robot_ip: "ROBOT_IP"
+port: 8080
+desk_username: "YOUR_USERNAME"
+desk_password: "YOUR_PASSWORD"
+```
+
+Start the RPC server on the robot PC:
+
+```bash
+python hardware/robot/scripts/rpc_server.py
+```
+
+Connect from any machine:
+
+```python
+from hardware.robot.rpc_client import RPCClient
+
+robot = RPCClient(url="http://ROBOT_IP:8080/RPC2")
+pose = robot.get_cartesian_pose()
+robot.home_robot()
+```
+
+### Submodules
+
+| Submodule | Purpose |
+|-----------|---------|
+| `digit-interface` | USB driver for DIGIT tactile sensor |
+
+---
+
+## Testing
+
+```bash
+pytest                        # all tests
+pytest -m "not hardware"      # skip tests requiring physical devices
+pytest -m "not hardware and not slow"   # CI-safe subset
+```
+
+---
+
+## Module Reference
+
+| Module | Key classes |
+|--------|------------|
+| `touch/base.py` | `TactileSensorInterface` |
+| `touch/preprocessing/base.py` | `PreprocessingInterface` |
+| `touch/real/digit.py` | `DigitSensor` |
+| `touch/real/digit_rpc_client.py` | `RemoteDigitSensor` — drop-in remote sensor over XML-RPC |
+| `touch/real/scripts/digit_rpc_server.py` | `DigitRPCServer` — runs on the USB-connected machine |
+| `touch/virtual/mock/mock_digit.py` | `MockDigitSensor` |
+| `touch/virtual/model_based/vision2touch/` | D2T depth→tactile pipeline |
+| `touch/force/sparsh/force_estimator.py` | `SparshForceEstimator` |
+| `touch/force/sparsh/digit_force_estimation.py` | `SparshForceController` |
+| `hardware/cameras/base.py` | `CameraInterface`, `CameraIntrinsics` |
+| `hardware/cameras/orbbec.py` | `OrbbecCamera` |
+| `hardware/cameras/realsense.py` | `RealSenseCamera` |
+| `hardware/robot/rpc_client.py` | `RPCClient` |
+| `hardware/robot/desk_pylibfranka.py` | `Desk` — Franka Desk interface |
+| `perception/base.py` | `StreamingSegmenterInterface`, `PoseTrackerInterface`, `ObjectPoseInterface`, `FeatureMatcherInterface` |
+| `perception/segmentation/sam2.py` | `SAM2Segmentator` |
+| `perception/segmentation/sam3.py` | `SAM3Segmentator` |
+| `perception/threed/icp_tracker.py` | `SingleObjectPoseTracker` |
+| `perception/threed/rgbd_object_pose_estimator.py` | `RGBDObjectPoseEstimator` |
+| `perception/threed/static_object_reconstructor.py` | `StaticObjectReconstructor` |
+| `perception/feature_matching/roma.py` | `RoMaMatcher` |
+| `perception/feature_matching/cotracker.py` | `CoTrackerMatcher` |
+| `pipeline/base.py` | `Stage`, `Pipeline`, `PipelineContext`, `StageSkip` |
+| `pipeline/stages.py` | `CaptureStage`, `SegmentStage`, `PoseStage`, `RenderStage`, `PredictStage`, `ControlStage`, `LogStage`, `RecordStage` |
+| `core/transforms.py` | `rt2hom`, `mat2quat`, `hom2tq`, `pos_orn_to_matrix`, `matrix_to_pos_orn` |
+| `core/pointcloud.py` | `rgbd_to_pcd`, `make_o3d_intrinsics`, `depth_color_mask_to_rgbd` |
+| `config/registry.py` | `ComponentRegistry` |
+
+---
+
+## References
+
+- **RoMa**: Robust Dense Feature Matching.
+  Edstedt et al. (2023). *RoMa: Robust Dense Feature Matching*. arXiv:2305.15404.
+  [Project Page](https://parskatt.github.io/RoMa/)
+
+- **SAM 2**: Segment Anything in Images and Videos.
+  Ravi et al. (2024). arXiv:2408.00714.
+  [GitHub](https://github.com/facebookresearch/sam2)
+
+- **CoTracker**: It is Better to Track Together.
+  Karaev et al. (2023). arXiv:2307.07635.
+  [Project Page](https://co-tracker.github.io/)
+
+- **Sparsh**: Self-supervised touch representations for vision-based tactile sensing.
+  Higuera et al. (2024). arXiv:2410.24090.
+  [GitHub](https://github.com/facebookresearch/sparsh)
+
+- **DIGIT**: A Novel Design for a Low-Cost Compact High-Resolution Tactile Sensor.
+  Lambeta et al. (2020). *IEEE RA-L*, 5(3), 3838–3845.
+  [GitHub](https://github.com/facebookresearch/digit-interface)
+
+- **Tacto**: A Fast, Flexible, and Open-source Simulator for High-Resolution Vision-based Tactile Sensors.
+  Wang et al. (2020). arXiv:2012.08495.
+  [GitHub](https://github.com/facebookresearch/tacto)
