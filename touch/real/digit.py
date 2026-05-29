@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
+import subprocess
 import time
 import traceback
 from typing import Optional, Tuple
@@ -123,6 +126,29 @@ class DigitSensor(TactileSensorInterface):
 
     # ── internals ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _ensure_device_node(dev) -> None:
+        """Create a missing /dev/videoX node inside the container.
+
+        Docker containers have their own /dev tmpfs. Device nodes created on the
+        host after container start (e.g. a sensor plugged in later) don't appear
+        automatically. The sysfs entry is always present, so we can read the
+        major:minor from it and call mknod ourselves. Requires --privileged.
+        """
+        node = dev.device_node
+        if node and not os.path.exists(node):
+            dev_attr = dev.attributes.get("dev")
+            if dev_attr:
+                major, minor = dev_attr.decode().split(":")
+                devnum = os.makedev(int(major), int(minor))
+                try:
+                    os.mknod(node, 0o666 | stat.S_IFCHR, devnum)
+                    os.chmod(node, 0o666)
+                except PermissionError:
+                    # Non-root inside a privileged container — delegate to sudo.
+                    subprocess.run(["sudo", "mknod", node, "c", major, minor], check=True)
+                    subprocess.run(["sudo", "chmod", "0666", node], check=True)
+
     def _make_digit(self) -> Digit:
         """Construct a Digit instance by reading sysfs attributes directly.
 
@@ -142,6 +168,7 @@ class DigitSensor(TactileSensorInterface):
                     continue
                 bcd = parent.attributes.get("bcdDevice")
                 manufacturer = parent.attributes.get("manufacturer")
+                self._ensure_device_node(dev)
                 digit = Digit(serial=None)  # skip populate() / DigitHandler lookup
                 digit.serial = self._serial
                 digit.dev_name = dev.device_node
