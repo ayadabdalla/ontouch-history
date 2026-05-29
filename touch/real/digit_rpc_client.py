@@ -3,6 +3,7 @@ from __future__ import annotations
 import xmlrpc.client
 from typing import Optional
 
+import cv2
 import numpy as np
 
 from touch.base import TactileSensorInterface
@@ -29,11 +30,13 @@ class RemoteDigitSensor(TactileSensorInterface):
         host: str,
         port: int = _DEFAULT_PORT,
         preprocessing: Optional[PreprocessingInterface] = None,
+        jpeg_quality: int = 85,
     ) -> None:
         super().__init__(preprocessing=preprocessing)
         self._url = f"http://{host}:{port}/RPC2"
         self._proxy = xmlrpc.client.ServerProxy(self._url, allow_none=True)
         self._serial: Optional[str] = None
+        self._jpeg_quality = jpeg_quality
 
     # ── TactileSensorInterface ────────────────────────────────────────────────
 
@@ -58,13 +61,11 @@ class RemoteDigitSensor(TactileSensorInterface):
             pass
 
     def _get_raw_frame(self) -> np.ndarray:
-        result = self._proxy.get_frame()
+        result = self._proxy.get_frame_jpeg(self._jpeg_quality)
         if isinstance(result, dict) and "error" in result:
             raise RuntimeError(f"Remote get_frame failed: {result['error']}")
-        data: bytes = result["data"].data
-        shape = tuple(result["shape"])
-        dtype = np.dtype(result["dtype"])
-        return np.frombuffer(data, dtype=dtype).reshape(shape).copy()
+        buf = np.frombuffer(result["data"].data, dtype=np.uint8)
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)
 
     def get_serial(self) -> str:
         if self._serial is None:

@@ -15,7 +15,6 @@ import argparse
 import signal
 import sys
 import threading
-import time
 import traceback
 import xmlrpc.client
 import xmlrpc.server
@@ -28,7 +27,6 @@ from touch.real.digit import DigitSensor
 
 _DEFAULT_HOST = "0.0.0.0"
 _DEFAULT_PORT = 9100
-_STREAM_INTERVAL = 1 / 60  # target ~60 fps capture
 
 
 class _DigitRPCHandler:
@@ -129,7 +127,6 @@ class _DigitRPCHandler:
                         self._latest_frame = frame
             except Exception:
                 traceback.print_exc()
-            time.sleep(_STREAM_INTERVAL)
 
 
 class DigitRPCServer:
