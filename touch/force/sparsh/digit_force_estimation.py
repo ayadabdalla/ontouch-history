@@ -309,10 +309,10 @@ class SparshForceController:
         if self._robot is None:
             return
         try:
-            current = self._robot.call("get_gripper_width")["gripper_width"]
-            new = float(np.clip(current + delta, 0, 1))
+            current = self._robot.call("get_gripper_width")["gripper_width"] / 0.08
+            new = float(np.clip(current + delta, 0, 1)) * 0.08
             self._robot.call("set_gripper_width", new)
-            print(f"Gripper: {current:.4f} → {new:.4f}")
+            print(f"Gripper: {current:.4f} → {new/0.08:.4f}")
         except Exception as e:
             print(f"Error adjusting gripper: {e}")
 

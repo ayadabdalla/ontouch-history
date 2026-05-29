@@ -17,7 +17,8 @@ formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(messag
 console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 
-ROBOT_URL = "http://10.42.0.175:9000/RPC2"
+# ROBOT_URL = "http://10.42.0.175:9000/RPC2"
+ROBOT_URL = "http://172.17.0.1:9002/RPC2"
 
 def main():
     parser = argparse.ArgumentParser(description="Enable or disable robot guiding mode")

@@ -21,6 +21,7 @@ import xmlrpc.client
 import xmlrpc.server
 from typing import Optional
 
+import cv2
 import numpy as np
 
 from touch.real.digit import DigitSensor
@@ -78,6 +79,17 @@ class _DigitRPCHandler:
             "dtype": str(frame.dtype),
         }
 
+    def get_frame_jpeg(self, quality: int = 85) -> dict:
+        """Return the latest frame as JPEG bytes — much smaller than raw."""
+        with self._lock:
+            frame = self._latest_frame
+        if frame is None:
+            return {"error": "no frame yet — sensor may still be initializing"}
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        if not ok:
+            return {"error": "JPEG encoding failed"}
+        return {"data": xmlrpc.client.Binary(buf.tobytes())}
+
     def set_intensity_rgb(self, r: int, g: int, b: int) -> dict:
         try:
             self._sensor.set_intensity_rgb(r, g, b)
@@ -134,7 +146,7 @@ class DigitRPCServer:
         )
         self._server.allow_reuse_address = True
 
-        for method in ("connect", "disconnect", "ping", "get_serial", "get_frame", "get_frame_meta", "set_intensity_rgb"):
+        for method in ("connect", "disconnect", "ping", "get_serial", "get_frame", "get_frame_jpeg", "get_frame_meta", "set_intensity_rgb"):
             self._server.register_function(getattr(self._handler, method), method)
 
         print(f"[DigitRPCServer] Initialized for serial={serial} on {host}:{port}")
