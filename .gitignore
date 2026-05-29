@@ -1,0 +1,36 @@
+# environment
+.ontouch_venv
+.venv
+*.code-workspace
+
+# cache files
+*__pycache__*
+*.egg-info/
+
+# data files
+*.json
+*.txt
+*.npy
+*.png
+*.raw
+*.npz
+*.mp4
+*.yaml
+*.onnx
+*.ply
+*.obj
+data/
+runs/
+
+# docs
+evaluation/static_grasping/README.md
+
+# models
+*.safetensors
+*.ckpt
+*.pt
+wandb/
+*.ckpt
+
+# point cloud data
+*.pcd

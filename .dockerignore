@@ -1,0 +1,48 @@
+# Version control
+.git/
+.gitmodules
+
+# Python caches
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+*.egg
+
+# Virtual environments
+.ontouch_venv/
+.venv/
+venv/
+env/
+
+# IDE / editor
+*.code-workspace
+.vscode/
+.idea/
+
+# Data and outputs (large; mounted at runtime instead)
+data/
+runs/
+wandb/
+
+# Model weights and checkpoints
+*.safetensors
+*.ckpt
+*.pt
+*.onnx
+*.pth
+
+# Point cloud / mesh data
+*.pcd
+*.ply
+*.obj
+
+# Recordings
+*.npz
+*.npy
+*.mp4
+*.avi
+*.mov
+
+# Misc
+*.log
+*.tmp

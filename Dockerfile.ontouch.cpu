@@ -1,0 +1,116 @@
+FROM ubuntu:24.04
+
+# ── Build args ────────────────────────────────────────────────────────────────
+ARG USERNAME=vscode
+ARG USER_UID=1003
+ARG USER_GID=$USER_UID
+
+ARG DEBIAN_FRONTEND=noninteractive
+ENV TZ=Etc/UTC
+
+# ── Rename ubuntu → vscode user ───────────────────────────────────────────────
+RUN usermod -l $USERNAME ubuntu \
+    && groupmod -n $USERNAME ubuntu \
+    && usermod -d /home/$USERNAME -m $USERNAME \
+    && usermod -u $USER_UID $USERNAME \
+    && groupmod -g $USER_GID $USERNAME \
+    && apt-get update \
+    && apt-get install -y sudo \
+    && echo $USERNAME ALL=\(root\) NOPASSWD:ALL > /etc/sudoers.d/$USERNAME \
+    && chmod 0440 /etc/sudoers.d/$USERNAME
+
+RUN apt-get install -y tzdata
+RUN apt-get install -y software-properties-common
+RUN add-apt-repository ppa:deadsnakes/ppa
+RUN apt-get update && apt-get install -y \
+    python3.12 python3.12-venv python3.12-dev python3-pip \
+    curl git cmake build-essential \
+    liblz4-dev \
+    libgl1-mesa-dev libglib2.0-0 \
+    libsm6 libxrender1 libxext6 libx11-6 \
+    x11-apps \
+    libosmesa6-dev \
+    libgomp1 \
+    libusb-1.0-0-dev
+
+# Accept GitHub SSH host key system-wide so all users (incl. vscode) can reach it
+RUN ssh-keyscan github.com >> /etc/ssh/ssh_known_hosts
+
+# Pre-create directories with vscode ownership so the venv is user-owned from creation;
+# chown-after-root-install is fragile when a named volume is already seeded.
+RUN mkdir -p /opt/ontouch /opt/pyorbbecsdk /ontouch \
+    && chown $USERNAME:$USERNAME /opt/ontouch /opt/pyorbbecsdk /ontouch \
+    && mkdir -p /home/$USERNAME/.vscode-server \
+    && chown $USERNAME:$USERNAME /home/$USERNAME/.vscode-server
+
+USER $USERNAME
+
+# ── Python venv at /opt so it is never shadowed by the workspace bind-mount ───
+RUN python3.12 -m venv /opt/ontouch \
+    && /opt/ontouch/bin/python -m ensurepip --upgrade \
+    && /opt/ontouch/bin/pip install --upgrade pip setuptools wheel
+
+ENV VIRTUAL_ENV=/opt/ontouch
+ENV PATH="/opt/ontouch/bin:$PATH"
+
+# ── Copy requirements first to maximise layer cache hits ──────────────────────
+COPY --chown=$USERNAME:$USERNAME requirements-cpu.txt /ontouch/requirements-cpu.txt
+
+# Install numpy first — needed as a build-time dep by several packages
+RUN pip install numpy==1.26.0
+
+RUN --mount=type=ssh,uid=$USER_UID pip install -r /ontouch/requirements-cpu.txt
+
+# ── pyorbbecsdk: C++ extension — cmake build required before pip can install it ──
+RUN pip install pybind11
+RUN --mount=type=ssh,uid=$USER_UID git clone ssh://git@github.com/ayadabdalla/pyorbbecsdk /opt/pyorbbecsdk \
+    && cmake -S /opt/pyorbbecsdk -B /opt/pyorbbecsdk/build \
+        -Dpybind11_DIR=$(python -c "import pybind11; print(pybind11.get_cmake_dir())") \
+    && cmake --build /opt/pyorbbecsdk/build --parallel $(nproc) \
+    && sudo cmake --install /opt/pyorbbecsdk/build \
+    && pip install -e /opt/pyorbbecsdk
+
+# ── Copy source and install ───────────────────────────────────────────────────
+# NOTE: In the devcontainer workflow the host source tree is bind-mounted over
+# /ontouch at runtime, shadowing these layers. They exist solely to keep the
+# image self-contained for standalone `docker run` use (see notes below).
+# The devcontainer re-runs `pip install -e /ontouch` via postCreateCommand
+# after the bind-mount is in place.
+COPY --chown=$USERNAME:$USERNAME . /ontouch
+
+# ── Runtime notes ─────────────────────────────────────────────────────────────
+# Build:
+#   DOCKER_BUILDKIT=1 docker build --ssh default -t ontouch-cpu -f Dockerfile.ontouch.cpu .
+#
+# devcontainer (VS Code):
+#   Open the repo in VS Code and "Reopen in Container".
+#   The host source tree is bind-mounted at /ontouch; edits persist on the host.
+#   Rebuild the image only when dependencies (requirements, pyorbbecsdk) change.
+#
+# Standalone run (source tree bind-mounted for live edits):
+#   docker run --rm -it \
+#     --privileged \
+#     -v $(pwd):/ontouch \
+#     ontouch-cpu bash
+#
+# If you prefer not to use --privileged, pass devices explicitly instead:
+#   --device /dev/video0 \         # DIGIT USB camera
+#   --device /dev/bus/usb \        # Orbbec USB
+#
+# ── X forwarding (OpenCV imshow, Open3D viewer, etc.) ─────────────────────────
+# On the HOST before running the container (once per session):
+#   xhost +local:docker
+#
+# Then pass DISPLAY + the X11 socket into the container:
+#   docker run --rm -it \
+#     --privileged \
+#     -e DISPLAY=$DISPLAY \
+#     -v /tmp/.X11-unix:/tmp/.X11-unix \
+#     -v $(pwd):/ontouch \
+#     ontouch-cpu bash
+#
+# Verify X forwarding inside the container:
+#   xeyes
+#
+# To restore host X access policy after you're done:
+#   xhost -local:docker

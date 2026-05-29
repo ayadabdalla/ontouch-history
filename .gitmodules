@@ -1,0 +1,6 @@
+[submodule "digit-interface"]
+	path = digit-interface
+	url = https://github.com/ayadabdalla/digit-interface
+[submodule "pyorbbecsdk"]
+    path = pyorbbecsdk
+    url = https://github.com/ayadabdalla/pyorbbecsdk
