@@ -50,7 +50,7 @@ ENV VIRTUAL_ENV=/opt/ontouch
 ENV PATH="/opt/ontouch/bin:$PATH"
 
 # ── Copy requirements first to maximise layer cache hits ──────────────────────
-COPY --chown=$USERNAME:$USERNAME venv_requirements.txt /ontouch/venv_requirements.txt
+COPY --chown=$USERNAME:$USERNAME venv_requirements.txt /ontouch/requirements_gpu.txt
 
 # Install numpy first — needed as a build-time dep by several packages
 RUN pip install numpy==1.26.0
