@@ -50,7 +50,7 @@ ENV VIRTUAL_ENV=/opt/ontouch
 ENV PATH="/opt/ontouch/bin:$PATH"
 
 # ── Copy requirements first to maximise layer cache hits ──────────────────────
-COPY --chown=$USERNAME:$USERNAME venv_requirements.txt /ontouch/requirements_gpu.txt
+COPY --chown=$USERNAME:$USERNAME requirements_gpu.txt /ontouch/requirements_gpu.txt
 
 # Install numpy first — needed as a build-time dep by several packages
 RUN pip install numpy==1.26.0
@@ -58,7 +58,7 @@ RUN pip install numpy==1.26.0
 # Install all requirements except the ontouch package itself (installed from source below).
 # Private SSH repos require --mount=type=ssh.
 RUN --mount=type=ssh,uid=$USER_UID bash -c \
-    'grep -v "^ontouch==" /ontouch/venv_requirements.txt \
+    'grep -v "^ontouch==" /ontouch/requirements_gpu.txt \
      | pip install -r /dev/stdin'
 
 # ── Copy source last so pip layers above stay cached on code-only changes ─────
