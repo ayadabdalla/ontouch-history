@@ -1,0 +1,66 @@
+FROM nvidia/cuda:12.6.0-devel-ubuntu24.04
+
+# ── Build args ────────────────────────────────────────────────────────────────
+ARG USERNAME=vscode
+ARG USER_UID=1000
+ARG USER_GID=$USER_UID
+
+ARG DEBIAN_FRONTEND=noninteractive
+ENV TZ=Etc/UTC
+
+# ── Rename ubuntu → vscode user ───────────────────────────────────────────────
+RUN usermod -l $USERNAME ubuntu \
+    && groupmod -n $USERNAME ubuntu \
+    && usermod -d /home/$USERNAME -m $USERNAME \
+    && usermod -u $USER_UID $USERNAME \
+    && groupmod -g $USER_GID $USERNAME \
+    && apt-get update \
+    && apt-get install -y sudo \
+    && echo $USERNAME ALL=\(root\) NOPASSWD:ALL > /etc/sudoers.d/$USERNAME \
+    && chmod 0440 /etc/sudoers.d/$USERNAME
+
+RUN apt-get install -y tzdata
+RUN apt-get install -y software-properties-common
+RUN add-apt-repository ppa:deadsnakes/ppa
+RUN apt-get update && apt-get install -y \
+    python3.12 python3.12-venv python3.12-dev python3-pip \
+    curl git cmake \
+    liblz4-dev \
+    libgl1-mesa-dev libglib2.0-0 \
+    libsm6 libxrender1 libxext6 \
+    libosmesa6-dev libgomp1
+
+# Accept GitHub SSH host key system-wide so all users (incl. vscode) can reach it
+RUN ssh-keyscan github.com >> /etc/ssh/ssh_known_hosts
+
+# Pre-create directories with vscode ownership so the venv is user-owned from creation
+RUN mkdir -p /opt/ontouch /ontouch \
+    && chown $USERNAME:$USERNAME /opt/ontouch /ontouch \
+    && mkdir -p /home/$USERNAME/.vscode-server \
+    && chown $USERNAME:$USERNAME /home/$USERNAME/.vscode-server
+
+USER $USERNAME
+
+# ── Python venv at /opt so it is never shadowed by the workspace bind-mount ───
+RUN python3.12 -m venv /opt/ontouch \
+    && /opt/ontouch/bin/python -m ensurepip --upgrade \
+    && /opt/ontouch/bin/pip install --upgrade pip setuptools wheel
+
+ENV VIRTUAL_ENV=/opt/ontouch
+ENV PATH="/opt/ontouch/bin:$PATH"
+
+# ── Copy requirements first to maximise layer cache hits ──────────────────────
+COPY --chown=$USERNAME:$USERNAME venv_requirements.txt /ontouch/venv_requirements.txt
+
+# Install numpy first — needed as a build-time dep by several packages
+RUN pip install numpy==1.26.0
+
+# Install all requirements except the ontouch package itself (installed from source below).
+# Private SSH repos require --mount=type=ssh.
+RUN --mount=type=ssh,uid=$USER_UID bash -c \
+    'grep -v "^ontouch==" /ontouch/venv_requirements.txt \
+     | pip install -r /dev/stdin'
+
+# ── Copy source last so pip layers above stay cached on code-only changes ─────
+COPY --chown=$USERNAME:$USERNAME . /ontouch
+RUN pip install -e /ontouch
