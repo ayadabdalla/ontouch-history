@@ -20,7 +20,7 @@ reading at frame t.  This approximates the solid-angle coverage of the object
 independent of camera–object distance.
 
 Output layout per recording:
-    <recording_dir>/best_frame_per_camera/
+    <recording_dir>/threed_object_poses/
         best_frames.json          – frame indices + raw/normalised scores per camera
         {cam}_color.png
         {cam}_depth.npy
@@ -39,7 +39,7 @@ _DEFAULT_CFG = os.path.join(os.path.dirname(__file__), "..", "conf", "threed_obj
 cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
 
 DATA_ROOT = cfg.data_root
-OUTPUT_SUBDIR = "best_frame_per_camera"
+OUTPUT_SUBDIR = "threed_object_poses"
 
 # Among frames whose normalised score is within this fraction of the best,
 # prefer the one with the most raw mask pixels (closest perspective).
@@ -78,7 +78,7 @@ def depth_to_meters(depth_raw: np.ndarray, scale) -> np.ndarray:
     """Convert a raw depth frame to float32 metres."""
     if scale is None:
         return depth_raw.astype(np.float32) * 1e-3  # orbbec: mm -> m
-    return depth_raw.astype(np.float32) * float(scale)
+    return depth_raw.astype(np.float32) * float(np.asarray(scale).flat[0])
 
 
 def compute_scores(masks: np.ndarray, depth_all: np.ndarray, depth_scales) -> np.ndarray:
@@ -116,7 +116,16 @@ def process_recording(rec_dir: str) -> None:
         print(f"  [skip] no segmentation_masks: {masks_path}")
         return
 
-    masks_dict = np.load(masks_path, allow_pickle=True).item()
+    raw = np.load(masks_path, allow_pickle=True)
+    if raw.ndim == 0:
+        masks_dict = raw.item()  # old format: 0-d array wrapping {cam: (N,H,W)}
+    else:
+        # new format: (N,) array of per-frame {cam: (H,W)} dicts → {cam: (N,H,W)}
+        masks_dict = {}
+        for frame_dict in raw:
+            for cam, mask in frame_dict.items():
+                masks_dict.setdefault(cam, []).append(mask)
+        masks_dict = {cam: np.array(frames) for cam, frames in masks_dict.items()}
 
     out_dir = os.path.join(rec_dir, OUTPUT_SUBDIR)
     os.makedirs(out_dir, exist_ok=True)
@@ -196,7 +205,7 @@ def main():
             print(f"[skip] category excluded: {rec_dir}")
             continue
         out_dir = os.path.join(rec_dir, OUTPUT_SUBDIR)
-        if os.path.isdir(out_dir):
+        if os.path.exists(os.path.join(out_dir, "best_frames.json")):
             print(f"[skip] already done: {rec_dir}")
             continue
         print(f"Processing: {rec_dir}")

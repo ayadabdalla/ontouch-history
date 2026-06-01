@@ -7,7 +7,7 @@ Output: per-frame subdirectory with pointcloud, vertex-colored mesh, and pose.
 Output layout:
     {out_dir}/frame_{id}/pointcloud.ply
     {out_dir}/frame_{id}/mesh.ply
-    {out_dir}/frame_{id}/pose.npz
+    {out_dir}/frame_{id}/scale.npz
 
 Expected input layout:
     {base_dir}/images/image_{id}.png
@@ -22,7 +22,7 @@ from omegaconf import OmegaConf
 from perception.threed.sam3d_pose_estimator import SAM3DPoseEstimator
 from perception.threed.sam3d_utils import (
     cam_dir_prefix, depth_scale_for, load_intrinsics,
-    read_mask, read_rgb, save_colored_mesh, save_pointcloud, save_pose_npz,
+    read_mask, read_rgb, save_colored_mesh, save_pointcloud, save_scale_npz,
 )
 
 PIPELINE_CFG = "/path/to/sam3d/checkpoints/pipeline.yaml"  # update before running
@@ -77,7 +77,7 @@ for fname in rgb_files:
         continue
 
     save_colored_mesh(frame_dir, result)
-    save_pose_npz(frame_dir, result)
+    save_scale_npz(frame_dir, result)
     processed += 1
     print(f"[{frame_id}] saved")
 

@@ -256,6 +256,42 @@ def save_masks_npy(masks: dict[int, np.ndarray], npy_dir: str, camera_name: str,
 
 
 
+def save_points_npy(prompts: list[tuple[int, list[Point]]], npy_dir: str, camera_name: str, n_frames: int) -> None:
+    """Save prompt points to segmentation_points/segmentation_points.npy.
+
+    Mirrors the online recording format: (N,) object array of per-frame dicts,
+    {camera_name: [(x, y), ...]}.  Each frame gets the points from the most
+    recent prompt at or before that frame; frames before the first prompt get [].
+    Multiple cameras are merged by calling this function once per camera.
+    """
+    points_dir = Path(npy_dir).parent / "segmentation_points"
+    os.makedirs(points_dir, exist_ok=True)
+    npy_path = points_dir / "segmentation_points.npy"
+
+    if npy_path.exists():
+        existing = np.load(npy_path, allow_pickle=True)
+        if existing.ndim == 1 and len(existing) == n_frames:
+            frame_dicts = [dict(d) for d in existing]
+        else:
+            print(f"Warning: existing {npy_path} has incompatible format/length — reinitializing.")
+            frame_dicts = [{} for _ in range(n_frames)]
+    else:
+        frame_dicts = [{} for _ in range(n_frames)]
+
+    sorted_prompts = sorted(prompts, key=lambda p: p[0])
+    for i, (frame_idx, pts) in enumerate(sorted_prompts):
+        end = sorted_prompts[i + 1][0] if i + 1 < len(sorted_prompts) else n_frames
+        xy = [(x, y) for x, y, _ in pts]
+        for f in range(frame_idx, end):
+            frame_dicts[f][camera_name] = xy
+    if sorted_prompts:
+        for f in range(sorted_prompts[0][0]):
+            frame_dicts[f][camera_name] = []
+
+    np.save(str(npy_path), np.array(frame_dicts, dtype=object))
+    print(f"Saved points for '{camera_name}' ({len(sorted_prompts)} prompt(s)) → {npy_path}")
+
+
 def save_masks(masks: dict[int, np.ndarray], frame_paths: list[str], output_dir: str):
     os.makedirs(output_dir, exist_ok=True)
     for idx, mask in sorted(masks.items()):
@@ -399,19 +435,10 @@ def discover_recordings(cfg, overwrite=False) -> list[dict]:
                         else cam.name in list(overwrite)
                     )
                     if not cam_overwrite:
-                        npy_path = Path(npy_dir) / "segmentation_masks.npy"
-                        cam_done = False
-                        if npy_path.exists():
-                            try:
-                                existing = np.load(npy_path, allow_pickle=True)
-                                cam_done = (
-                                    existing.ndim == 1
-                                    and len(existing) > 0
-                                    and cam.name in existing[0]
-                                    and existing[0][cam.name] is not None
-                                )
-                            except Exception:
-                                pass
+                        # Consider done only if the offline output directory exists —
+                        # not the npy key, which may have been populated by the online
+                        # collection script and should be overwritten by offline runs.
+                        cam_done = masks_dir.is_dir() and any(masks_dir.iterdir())
                         if cam_done:
                             print(f"SKIP (already done): {label}")
                             continue
@@ -540,6 +567,7 @@ def run_single(predictor: "SAM2OfflinePredictor", run: dict, loss_threshold: int
         save_overlays(accumulated_masks, frame_paths, output_path)
     if accumulated_masks:
         save_masks_npy(accumulated_masks, run["npy_dir"], camera_name, n_frames)
+        save_points_npy(prompts, run["npy_dir"], camera_name, n_frames)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

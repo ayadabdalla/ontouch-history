@@ -4,7 +4,7 @@ Run SAM3D inference on the best frame per recording and save the colored mesh.
 Reads best_frames.json (produced by retrieve_closest_frame_with_highest_n_per_camera.py).
 Outputs per-recording to {base_dir}/threed_object_poses/{cam}/:
     mesh.ply   — vertex-colored mesh
-    pose.npz   — translation / rotation / scale
+    scale.npz  — mesh scale
 
 Config (touch/dataset/conf/threed_object_poses.yaml):
     data_root, cams, pipeline_cfg, skip_categories
@@ -19,7 +19,7 @@ from perception.threed.sam3d_pose_estimator import SAM3DPoseEstimator
 from perception.threed.sam3d_utils import (
     cam_dir_prefix, depth_scale_for, find_extracted_dirs,
     load_best_frame_idx, load_intrinsics, read_rgb,
-    save_colored_mesh, save_pose_npz,
+    save_colored_mesh, save_scale_npz,
 )
 
 _DEFAULT_CFG = os.path.join(
@@ -91,7 +91,7 @@ for base_dir in find_extracted_dirs(DATA_ROOT):
 
         os.makedirs(out_dir, exist_ok=True)
         save_colored_mesh(out_dir, result)
-        save_pose_npz(out_dir, result)
+        save_scale_npz(out_dir, result)
 
         label = "/".join(parts[-3:])
         print(f"[{label}] [{cam}] frame {frame_idx:04d} saved → threed_object_poses/{cam}/")

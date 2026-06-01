@@ -3,7 +3,7 @@ Batch-export pose + mesh from the clearest-view frame of every recording.
 
 For each recording under DATA_ROOT that has a sam3D_output_{cam}/ directory:
   1. Reads best_frames.json to find the clearest-view frame index.
-  2. Extracts pose.npz, mesh.ply, mesh.obj from the matching .npy file.
+  2. Extracts scale.npz, mesh.ply, mesh.obj from the matching .npy file.
   3. Copies mesh.ply and mesh.obj into a sibling sam3d_mesh/ folder.
 
 Usage:
@@ -54,10 +54,8 @@ for base_dir in find_extracted_dirs(DATA_ROOT):
             os.makedirs(per_frame_dir, exist_ok=True)
             tri.export(ply_path)
             tri.export(os.path.join(per_frame_dir, "mesh.obj"))
-            pose_keys = ("translation", "rotation", "scale")
-            pose_dict = {k: to_numpy(sam3d_out[k]) for k in pose_keys if k in sam3d_out}
-            if pose_dict:
-                np.savez_compressed(os.path.join(per_frame_dir, "pose.npz"), **pose_dict)
+            if "scale" in sam3d_out:
+                np.savez_compressed(os.path.join(per_frame_dir, "scale.npz"), scale=to_numpy(sam3d_out["scale"]))
             print(f"  [extracted] {label}  frame {frame_idx:06d}")
             processed += 1
         except Exception as exc:

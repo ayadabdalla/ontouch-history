@@ -111,7 +111,7 @@ def _pca_extents_and_axes(pcd: o3d.geometry.PointCloud):
     pts = np.asarray(pcd.points)
     centered = pts - pts.mean(axis=0)
     _, _, Vt = np.linalg.svd(centered, full_matrices=False)
-    extents = np.array([(centered @ v).ptp() for v in Vt])
+    extents = np.array([np.ptp(centered @ v) for v in Vt])
     return extents, Vt
 
 

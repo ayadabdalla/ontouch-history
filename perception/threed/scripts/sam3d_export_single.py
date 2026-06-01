@@ -2,7 +2,7 @@
 Extract and export pose + colored mesh from a single SAM3D per-frame .npy file.
 
 Reads a {cam: sam3d_dict} .npy file, exports:
-  pose.npz  — translation, rotation, scale
+  scale.npz — mesh scale
   mesh.ply  — vertex-colored mesh
   mesh.obj  — geometry-only (for compatibility)
 
@@ -32,15 +32,12 @@ data = np.load(npy_path, allow_pickle=True).item()
 sam3d_out = data[cam]
 print("Keys:", list(sam3d_out.keys()))
 
-# pose
-pose_keys = ("translation", "rotation", "scale")
-pose_dict = {k: to_numpy(sam3d_out[k]) for k in pose_keys if k in sam3d_out}
-if pose_dict:
-    np.savez_compressed(os.path.join(out_dir, "pose.npz"), **pose_dict)
-    print("[saved] pose.npz")
+scale = to_numpy(sam3d_out["scale"]) if "scale" in sam3d_out else None
+if scale is not None:
+    np.savez_compressed(os.path.join(out_dir, "scale.npz"), scale=scale)
+    print("[saved] scale.npz")
 
 # mesh
-scale = pose_dict.get("scale")
 tri = mesh_to_trimesh(sam3d_out["mesh"][0], scale=scale)
 tri.export(os.path.join(out_dir, "mesh.ply"))
 tri.export(os.path.join(out_dir, "mesh.obj"))

@@ -33,7 +33,7 @@ _DEPTH_SCALE = {
 }
 
 _DEFAULT_CFG_PATH = (
-    Path(__file__).parents[3] / "collection" / "config" / "interactive_controller_cfg.yaml"
+    Path(__file__).parents[2] / "collection" / "config" / "interactive_controller_cfg.yaml"
 )
 
 
@@ -86,7 +86,7 @@ def find_extracted_dirs(root: str) -> Iterator[str]:
 
 def load_best_frame_idx(base_dir: str, cam: str) -> Optional[int]:
     """Read best_frames.json and return the clearest-view frame index for cam."""
-    json_path = os.path.join(base_dir, "best_frame_per_camera", "best_frames.json")
+    json_path = os.path.join(base_dir, "threed_object_poses", "best_frames.json")
     if not os.path.exists(json_path):
         return None
     with open(json_path) as f:
@@ -150,12 +150,10 @@ def save_colored_mesh(out_dir: str, result: ObjectPoseResult) -> None:
     tri.export(os.path.join(out_dir, "mesh.ply"))
 
 
-def save_pose_npz(out_dir: str, result: ObjectPoseResult) -> None:
-    """Save translation/rotation/scale from result.extras to pose.npz."""
-    keys = ("translation", "rotation", "scale")
-    pose_dict = {k: result.extras[k] for k in keys if k in result.extras}
-    if pose_dict:
-        np.savez_compressed(os.path.join(out_dir, "pose.npz"), **pose_dict)
+def save_scale_npz(out_dir: str, result: ObjectPoseResult) -> None:
+    """Save mesh scale from result.extras to scale.npz."""
+    if "scale" in result.extras:
+        np.savez_compressed(os.path.join(out_dir, "scale.npz"), scale=result.extras["scale"])
 
 
 def save_pointcloud(
