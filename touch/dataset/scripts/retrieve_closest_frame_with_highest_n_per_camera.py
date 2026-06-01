@@ -29,11 +29,16 @@ Output layout per recording:
 
 import json
 import os
+import sys
 
 import cv2
 import numpy as np
+from omegaconf import OmegaConf
 
-DATA_ROOT = "/mnt/air_lab_drive/ayad/d2t_data"
+_DEFAULT_CFG = os.path.join(os.path.dirname(__file__), "..", "conf", "threed_object_poses.yaml")
+cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
+
+DATA_ROOT = cfg.data_root
 OUTPUT_SUBDIR = "best_frame_per_camera"
 
 # Among frames whose normalised score is within this fraction of the best,
@@ -181,7 +186,7 @@ def process_recording(rec_dir: str) -> None:
         json.dump(summary, f, indent=2)
 
 
-SKIP_CATEGORIES = {"berry"}
+SKIP_CATEGORIES = set(OmegaConf.to_container(cfg.skip_categories, resolve=True))
 
 
 def main():

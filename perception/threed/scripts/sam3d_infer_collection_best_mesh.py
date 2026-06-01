@@ -1,0 +1,100 @@
+"""
+Run SAM3D inference on the best frame per recording and save the colored mesh.
+
+Reads best_frames.json (produced by retrieve_closest_frame_with_highest_n_per_camera.py).
+Outputs per-recording to {base_dir}/threed_object_poses/{cam}/:
+    mesh.ply   — vertex-colored mesh
+    pose.npz   — translation / rotation / scale
+
+Config (touch/dataset/conf/threed_object_poses.yaml):
+    data_root, cams, pipeline_cfg, skip_categories
+"""
+import os
+import sys
+
+import numpy as np
+from omegaconf import OmegaConf
+
+from perception.threed.sam3d_pose_estimator import SAM3DPoseEstimator
+from perception.threed.sam3d_utils import (
+    cam_dir_prefix, depth_scale_for, find_extracted_dirs,
+    load_best_frame_idx, load_intrinsics, read_rgb,
+    save_colored_mesh, save_pose_npz,
+)
+
+_DEFAULT_CFG = os.path.join(
+    os.path.dirname(__file__), "..", "..", "touch", "dataset", "conf", "threed_object_poses.yaml"
+)
+cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
+
+DATA_ROOT       = cfg.data_root
+CAMS            = list(OmegaConf.to_container(cfg.cams, resolve=True))
+PIPELINE_CFG    = cfg.pipeline_cfg
+SKIP_CATEGORIES = set(OmegaConf.to_container(cfg.skip_categories, resolve=True))
+
+sam3d_per_cam = {}
+for cam in CAMS:
+    intr = load_intrinsics(cam)
+    sam3d_per_cam[cam] = (SAM3DPoseEstimator(intr, PIPELINE_CFG, cam), depth_scale_for(cam), cam_dir_prefix(cam))
+print(f"SAM3D initialized for: {CAMS}")
+
+found = skipped = 0
+
+for base_dir in find_extracted_dirs(DATA_ROOT):
+    parts = base_dir.split(os.sep)
+    if any(p in SKIP_CATEGORIES for p in parts):
+        continue
+
+    seg_path = os.path.join(base_dir, "segmentation_masks", "segmentation_masks.npy")
+    if not os.path.exists(seg_path):
+        continue
+    seg_data = np.load(seg_path, allow_pickle=True)
+
+    for cam, (sam3d, depth_scale, prefix) in sam3d_per_cam.items():
+        frame_idx = load_best_frame_idx(base_dir, cam)
+        if frame_idx is None:
+            continue
+
+        out_dir  = os.path.join(base_dir, "threed_object_poses", cam)
+        ply_path = os.path.join(out_dir, "mesh.ply")
+        if os.path.exists(ply_path):
+            skipped += 1
+            continue
+
+        rgb_dir    = os.path.join(base_dir, f"{prefix}_color_images")
+        depth_path = os.path.join(base_dir, f"{prefix}_depth_data", f"{prefix}_depth_data.npy")
+
+        if not os.path.isdir(rgb_dir) or not os.path.exists(depth_path):
+            continue
+
+        rgb_files = sorted(f for f in os.listdir(rgb_dir) if f.endswith((".png", ".jpg", ".jpeg")))
+        if frame_idx >= len(rgb_files):
+            print(f"[warn] {base_dir} [{cam}]: frame_idx={frame_idx} out of range")
+            continue
+
+        rgb = read_rgb(os.path.join(rgb_dir, rgb_files[frame_idx]), cam)
+        if rgb is None:
+            continue
+
+        frame_masks = seg_data[frame_idx]
+        mask_raw = frame_masks.get(cam) if isinstance(frame_masks, dict) else None
+        if mask_raw is None:
+            continue
+        mask = (mask_raw > 0)
+
+        depth_all = np.load(depth_path, allow_pickle=True)
+        result = sam3d.update(color=rgb, mask=mask, depth=depth_all[frame_idx], depth_scale=depth_scale)
+
+        if result.mesh is None:
+            print(f"[warn] {base_dir} [{cam}]: no mesh returned")
+            continue
+
+        os.makedirs(out_dir, exist_ok=True)
+        save_colored_mesh(out_dir, result)
+        save_pose_npz(out_dir, result)
+
+        label = "/".join(parts[-3:])
+        print(f"[{label}] [{cam}] frame {frame_idx:04d} saved → threed_object_poses/{cam}/")
+        found += 1
+
+print(f"\nDone — saved: {found}, skipped (exists): {skipped}")
