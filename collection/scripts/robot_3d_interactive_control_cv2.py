@@ -116,7 +116,7 @@ class RobotInteractiveController:
         ## 3D pose tracker
         self.gt_mesh_path = self.cfg.gt_mesh_path
         self.pose_reconstructors: Dict[str, RGBDObjectPoseEstimator] = {}
-        self.threed_object_poses: List[Dict[str, np.ndarray]] = []
+        self.threed_object: List[Dict[str, np.ndarray]] = []
         self.target_ref_indices: Optional[np.ndarray] = None
         ## CoTracker session
         self.cotracker_device = (
@@ -173,7 +173,7 @@ class RobotInteractiveController:
         # Recording data
         self.recordings = (
             {
-                "threed_object_poses": [],
+                "threed_object": [],
                 "timestamps": [],
                 "robot_poses": [],
                 "robot_joint_states": [],
@@ -669,7 +669,7 @@ class RobotInteractiveController:
                     depth_scale=depth_scale_param,
                     force_update=True,
                 )
-            self.threed_object_poses.append(reconstructor_dict) # store poses per frame
+            self.threed_object.append(reconstructor_dict) # store poses per frame
         self.current_frame_poses = reconstructor_dict
 
         # SAM3D pose estimation (mutually exclusive with ICP — selected via pose_estimator config)
@@ -696,7 +696,7 @@ class RobotInteractiveController:
                 except Exception as e:
                     print(f"[SAM3D] Failed on camera {cam}: {e}")
                     self.current_sam3d_outputs[cam] = np.nan
-            self.threed_object_poses.append(sam3d_dict)
+            self.threed_object.append(sam3d_dict)
             self.current_frame_poses = sam3d_dict
 
         # Create and display main view
@@ -1078,7 +1078,7 @@ class RobotInteractiveController:
         try:
           
             if self.enable_3D_pose_tracker and self.pose_reconstructors is not None:
-                self.recordings["threed_object_poses"] = self.threed_object_poses
+                self.recordings["threed_object"] = self.threed_object
             self.recordings["timestamps"].append(time.time())
             self.recordings["robot_poses"].append(
                 self.robot.call("get_pose_matrix")["pose_matrix"]

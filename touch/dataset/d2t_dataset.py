@@ -10,7 +10,7 @@ import torch
 from torch.utils.data import Dataset
 from torchvision import transforms as T
 
-from .discovery import DiscoveryProtocol, RecordingPaths, discover_interactive_controller
+from .discovery import D2TRecordingPaths, DiscoveryProtocol, discover_interactive_controller
 
 
 def read_depth_png(path: str, far_clip_m: float = 10.0) -> np.ndarray:
@@ -83,7 +83,7 @@ class D2TDataset(Dataset):
     def __init__(
         self,
         source: str | Sequence[str],
-        discovery: DiscoveryProtocol = discover_interactive_controller,
+        discovery: DiscoveryProtocol[D2TRecordingPaths] = discover_interactive_controller,
         contact_max_m: float = 0.04,
         far_clip_m: float = 10.0,
         side: Literal["left", "right", "both"] = "both",
@@ -195,7 +195,7 @@ class D2TDataset(Dataset):
 
         print(f"[dataset] total samples: {len(self.samples)}")
 
-    def get_original_nth_bg_by_side(self, nth: int = 3, recording: Optional[RecordingPaths] = None) -> dict:
+    def get_original_nth_bg_by_side(self, nth: int = 3, recording: Optional[D2TRecordingPaths] = None) -> dict:
         """Load the Nth (1-based) Digit frame per side from the given recording, bypassing contact filtering."""
         if recording is None:
             return {}

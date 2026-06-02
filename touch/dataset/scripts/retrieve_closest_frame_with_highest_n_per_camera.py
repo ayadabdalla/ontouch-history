@@ -20,7 +20,7 @@ reading at frame t.  This approximates the solid-angle coverage of the object
 independent of camera–object distance.
 
 Output layout per recording:
-    <recording_dir>/threed_object_poses/
+    <recording_dir>/threed_object/
         best_frames.json          – frame indices + raw/normalised scores per camera
         {cam}_color.png
         {cam}_depth.npy
@@ -39,7 +39,7 @@ _DEFAULT_CFG = os.path.join(os.path.dirname(__file__), "..", "conf", "threed_obj
 cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
 
 DATA_ROOT = cfg.data_root
-OUTPUT_SUBDIR = "threed_object_poses"
+OUTPUT_SUBDIR = "threed_object"
 
 # Among frames whose normalised score is within this fraction of the best,
 # prefer the one with the most raw mask pixels (closest perspective).

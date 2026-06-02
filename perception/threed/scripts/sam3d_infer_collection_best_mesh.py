@@ -2,7 +2,7 @@
 Run SAM3D inference on the best frame per recording and save the colored mesh.
 
 Reads best_frames.json (produced by retrieve_closest_frame_with_highest_n_per_camera.py).
-Outputs per-recording to {base_dir}/threed_object_poses/{cam}/:
+Outputs per-recording to {base_dir}/threed_object/{cam}/:
     mesh.ply   — vertex-colored mesh
     scale.npz  — mesh scale
 
@@ -55,7 +55,7 @@ for base_dir in find_extracted_dirs(DATA_ROOT):
         if frame_idx is None:
             continue
 
-        out_dir  = os.path.join(base_dir, "threed_object_poses", cam)
+        out_dir  = os.path.join(base_dir, "threed_object", cam)
         ply_path = os.path.join(out_dir, "mesh.ply")
         if os.path.exists(ply_path):
             skipped += 1
@@ -94,7 +94,7 @@ for base_dir in find_extracted_dirs(DATA_ROOT):
         save_scale_npz(out_dir, result)
 
         label = "/".join(parts[-3:])
-        print(f"[{label}] [{cam}] frame {frame_idx:04d} saved → threed_object_poses/{cam}/")
+        print(f"[{label}] [{cam}] frame {frame_idx:04d} saved → threed_object/{cam}/")
         found += 1
 
 print(f"\nDone — saved: {found}, skipped (exists): {skipped}")

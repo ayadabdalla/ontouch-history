@@ -770,8 +770,8 @@ def run_camera_pipeline(
 # ---------------------------------------------------------------------------
 
 def _write_threed_object_poses(rec_dir: Path, cameras: List[str], cfg) -> None:
-    """Reconstruct threed_object_poses from per-camera ICP NPZs and write it to
-    threed_object_poses/threed_object_poses.npy in the same format the online
+    """Reconstruct threed_object from per-camera ICP NPZs and write it to
+    threed_object/threed_object.npy in the same format the online
     controller uses: List[Dict[cam_name, ObjectPoseResult]], length = total recording frames.
 
     Frames for which no valid ICP pose exists for a camera are omitted from that
@@ -786,7 +786,7 @@ def _write_threed_object_poses(rec_dir: Path, cameras: List[str], cfg) -> None:
             break
 
     if not total_frames:
-        print("  [SKIP] threed_object_poses: could not determine total frame count")
+        print("  [SKIP] threed_object: could not determine total frame count")
         return
 
     # Load per-camera ICP results.
@@ -820,7 +820,7 @@ def _write_threed_object_poses(rec_dir: Path, cameras: List[str], cfg) -> None:
         cam_results[cam_name] = (frame_idx, results)
 
     if not cam_results:
-        print("  [SKIP] threed_object_poses: no per-camera NPZ outputs found")
+        print("  [SKIP] threed_object: no per-camera NPZ outputs found")
         return
 
     # Build List[Dict[cam_name, ObjectPoseResult]], one dict per recording frame.
@@ -830,10 +830,10 @@ def _write_threed_object_poses(rec_dir: Path, cameras: List[str], cfg) -> None:
             if 0 <= f < total_frames:
                 poses_by_frame[f][cam_name] = results[i]
 
-    out_dir = rec_dir / "threed_object_poses"
+    out_dir = rec_dir / "threed_object"
     out_dir.mkdir(exist_ok=True)
-    np.save(str(out_dir / "threed_object_poses.npy"), np.array(poses_by_frame, dtype=object))
-    print(f"  Saved threed_object_poses ({total_frames} frames) → {out_dir / 'threed_object_poses.npy'}")
+    np.save(str(out_dir / "threed_object.npy"), np.array(poses_by_frame, dtype=object))
+    print(f"  Saved threed_object ({total_frames} frames) → {out_dir / 'threed_object.npy'}")
 
 
 # ---------------------------------------------------------------------------

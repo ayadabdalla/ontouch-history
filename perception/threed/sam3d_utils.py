@@ -86,7 +86,7 @@ def find_extracted_dirs(root: str) -> Iterator[str]:
 
 def load_best_frame_idx(base_dir: str, cam: str) -> Optional[int]:
     """Read best_frames.json and return the clearest-view frame index for cam."""
-    json_path = os.path.join(base_dir, "threed_object_poses", "best_frames.json")
+    json_path = os.path.join(base_dir, "threed_object", "best_frames.json")
     if not os.path.exists(json_path):
         return None
     with open(json_path) as f:
