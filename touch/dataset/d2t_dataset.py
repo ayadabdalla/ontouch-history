@@ -90,7 +90,7 @@ class D2TDataset(Dataset):
         require_both_contact: bool = True,
         subtract_background: bool = True,
         bg_frame: int = 3,
-        rotate_180: bool = True,
+        rotate_180: bool = False,
         use_colormap: bool = False,
         resize_to: Optional[Tuple[int, int]] = None,
         input_transform: Optional[T.Compose] = None,
@@ -125,7 +125,7 @@ class D2TDataset(Dataset):
         for rec in recordings:
             print(f"[dataset] found recording: {rec.root}")
 
-            manifest_path = Path(rec.cam_renders_dir) / "cam_renders_index.npz"
+            manifest_path = Path(rec.contact_depth_patches_dir) / "contact_depth_patches_index.npz"
             manifest = None
             if manifest_path.exists():
                 self.manifest_paths.append(str(manifest_path))
@@ -135,8 +135,8 @@ class D2TDataset(Dataset):
             else:
                 print(f"[dataset] no manifest at {manifest_path}")
 
-            left_depth_paths = list_depth_files(rec.cam_renders_dir, "cam_left")
-            right_depth_paths = list_depth_files(rec.cam_renders_dir, "cam_right")
+            left_depth_paths = list_depth_files(rec.contact_depth_patches_dir, "cam_left")
+            right_depth_paths = list_depth_files(rec.contact_depth_patches_dir, "cam_right")
             digit_left_paths = sorted(glob(os.path.join(rec.digit_left_dir, "*")))
             digit_right_paths = sorted(glob(os.path.join(rec.digit_right_dir, "*")))
 
@@ -172,12 +172,12 @@ class D2TDataset(Dataset):
                 if self.side in ("left", "both") and i < n_left and recording_frame_idx < n_digit_left and (
                     not self.require_both_contact and i in L_idx or self.require_both_contact
                 ):
-                    self.samples.append(("left", left_offset + i, i, it, manifest, digit_left_offset + recording_frame_idx))
+                    self.samples.append(("left", left_offset + i, i, rec, manifest, digit_left_offset + recording_frame_idx))
                     left_count += 1
                 if self.side in ("right", "both") and i < n_right and recording_frame_idx < n_digit_right and (
                     not self.require_both_contact and i in R_idx or self.require_both_contact
                 ):
-                    self.samples.append(("right", right_offset + i, i, it, manifest, digit_right_offset + recording_frame_idx))
+                    self.samples.append(("right", right_offset + i, i, rec, manifest, digit_right_offset + recording_frame_idx))
                     right_count += 1
 
             self.recording_sizes[rec.root] = {

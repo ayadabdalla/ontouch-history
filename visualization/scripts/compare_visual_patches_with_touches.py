@@ -245,11 +245,11 @@ def summarize_side(side_name, folder, cam_tag, far_clip_m=10.0):
 
 # ========== discovery ==========
 def find_cam_folders(base: str) -> list:
-    """Return all cam_renders dirs under base at any depth."""
+    """Return all contact_depth_patches dirs under base at any depth."""
     p = Path(base)
-    if p.name == "cam_renders" and p.is_dir():
+    if p.name == "contact_depth_patches" and p.is_dir():
         return [str(p)]
-    return sorted(str(q) for q in p.rglob("cam_renders") if q.is_dir())
+    return sorted(str(q) for q in p.rglob("contact_depth_patches") if q.is_dir())
 
 
 # ========== per-recording processing ==========
@@ -274,9 +274,9 @@ def process_recording(cam_folder: str, cfg):
         print("  No cam images found, skipping.")
         return
 
-    manifest_path = str(Path(cam_folder) / "cam_renders_index.npz")
+    manifest_path = str(Path(cam_folder) / "contact_depth_patches_index.npz")
     if not os.path.exists(manifest_path):
-        print("  No cam_renders_index.npz found, skipping.")
+        print("  No contact_depth_patches_index.npz found, skipping.")
         return
     manifest = np.load(manifest_path, allow_pickle=True)
     recording_frame_idx = manifest["recording_frame_idx"]
@@ -316,7 +316,7 @@ cfg = OmegaConf.load("conf/data_visualizer.yaml")
 
 cam_folders = find_cam_folders(cfg.base)
 if not cam_folders:
-    print(f"No cam_renders directories found under: {cfg.base}")
+    print(f"No contact_depth_patches directories found under: {cfg.base}")
 else:
     print(f"Found {len(cam_folders)} recording(s) under: {cfg.base}")
     for cam_folder in cam_folders:

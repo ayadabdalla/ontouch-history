@@ -612,7 +612,7 @@ def main():
     file_names = []
     for root, dirs, files in os.walk(collection_dir):
         for f in files:
-            if f.endswith('.npz') and f != 'cam_renders_index.npz':  # cam_renders_index.npz lives in cam_renders/ — not a recording NPZ
+            if f.endswith('.npz') and f != 'contact_depth_patches_index.npz':  # contact_depth_patches_index.npz lives in contact_depth_patches/ — not a recording NPZ
                 extracted_folder_name = f"extracted_{f.split('.')[0]}"
                 extracted_folder_path = os.path.join(root, extracted_folder_name)
                 if overwrite or not os.path.isdir(extracted_folder_path):

@@ -6,7 +6,6 @@ Config, data layout, XML requirements, and output format are documented in
 ../depth_patch/README.md.
 """
 import contextlib
-import glob as glob_module
 import os
 import shutil
 import tempfile
@@ -18,7 +17,7 @@ import imageio.v2 as iio
 from touch.virtual.model_based.vision2touch.depth_patch.math_renderer_utils import maybe_deg2rad
 from touch.virtual.model_based.vision2touch.depth_patch.robot_renderer_utils import ensure_Tx7
 from touch.virtual.model_based.vision2touch.depth_patch.gripper_renderer_utils import load_gripper_width_series
-from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import best_pose_by_rmse, load_offline_tracker_poses
+from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import best_pose_by_rmse, load_threed_object_poses
 from touch.virtual.model_based.vision2touch.depth_patch.file_readers_utils import recording_root_from_traj
 from touch.virtual.model_based.vision2touch.depth_patch import DepthPatchRenderer
 from omegaconf import OmegaConf
@@ -79,7 +78,7 @@ def main():
     # the offline tracker did not save T_robot_from_cad).
     # ------------------------------------------------------------------
     cam_to_robot = None
-    cam_to_robot_path = cfg.data_data_layout.cam_to_robot
+    cam_to_robot_path = cfg.data_layout.cam_to_robot
     if cam_to_robot_path and os.path.isfile(str(cam_to_robot_path)):
         try:
             cam_to_robot = _load_cam_to_robot(cam_to_robot_path)
@@ -122,59 +121,59 @@ def main():
 
     extracted_dirs.sort(key=lambda x: x[0])
     for recording_dir, _ in extracted_dirs:
-        traj_path = os.path.join(recording_dir, cfg.data_data_layout.traj)
+        traj_path = os.path.join(recording_dir, cfg.data_layout.traj)
 
         # ------------------------------------------------------------------
-        # Discover per-recording source mesh.
-        # Prefer mesh.obj (the vertex-colored mesh matching the ICP PLY),
-        # fall back to any .obj that is not a *_old* variant.
+        # Locate threed_object dir and find the source mesh (first key with
+        # a mesh.ply).
         # ------------------------------------------------------------------
-        mesh_dir = os.path.join(recording_dir, cfg.data_data_layout.mesh_dir)
-        preferred_obj = os.path.join(mesh_dir, "mesh.obj")
-        if os.path.isfile(preferred_obj):
-            src_mesh_path = preferred_obj
-        else:
-            obj_files = [f for f in sorted(glob_module.glob(os.path.join(mesh_dir, "*.obj")))
-                         if "_old" not in os.path.basename(f)]
-            if not obj_files:
-                obj_files = sorted(glob_module.glob(os.path.join(mesh_dir, "*.obj")))
-            if not obj_files:
-                logging.warning("No .obj mesh found under %s; skipping recording.", mesh_dir)
-                continue
-            src_mesh_path = obj_files[0]
-            if len(obj_files) > 1:
-                logging.warning("Multiple .obj files found; using: %s", src_mesh_path)
+        pose_keys = list(cfg.pose["keys"])
+        threed_object_dir = os.path.join(recording_dir, cfg.data_layout.threed_object_dir)
+
+        src_mesh_path = None
+        for key in pose_keys:
+            candidate = os.path.join(threed_object_dir, key, "mesh.ply")
+            if os.path.isfile(candidate):
+                src_mesh_path = candidate
+                logging.info("Using mesh from key '%s': %s", key, src_mesh_path)
+                break
+        if src_mesh_path is None:
+            logging.warning("No mesh.ply found under %s; skipping recording.", threed_object_dir)
+            continue
 
         # ------------------------------------------------------------------
-        # Load pca_scale_matrix and mesh_scale_scalar from the ICP NPZ so the
-        # renderer uses the same effective mesh shape as the pose tracker.
+        # Load poses from threed_object.npy — pca_scale_matrix and
+        # mesh_scale_scalar are stored in each ObjectPoseResult.extras.
         # ------------------------------------------------------------------
-        pose_keys = list(cfg.pose.keys)
-        pose_tracker_dir = os.path.join(recording_dir, cfg.data_layout.pose_tracker_dir)
-        pose_tracker_pattern = cfg.data_layout.pose_tracker_pattern
+        npy_path = os.path.join(threed_object_dir, "threed_object.npy")
+        poses_by_key, n_tracker_frames = load_threed_object_poses(
+            npy_path, pose_keys, camera_to_world=cam_to_robot,
+        )
 
+        # Extract pca_scale_matrix / mesh_scale_scalar from the first valid pose.
         pca_scale_matrix = np.eye(3)
         mesh_scale_scalar = 1.0
+        _scale_found = False
         for key in pose_keys:
-            npz_candidate = os.path.join(pose_tracker_dir, pose_tracker_pattern.format(key=key))
-            if os.path.isfile(npz_candidate):
-                _d = np.load(npz_candidate, allow_pickle=True)
-                if "pca_scale_matrix" in _d:
-                    pca_scale_matrix = np.asarray(_d["pca_scale_matrix"])
-                if "mesh_scale_scalar" in _d:
-                    mesh_scale_scalar = float(_d["mesh_scale_scalar"])
-                logging.info(
-                    "Loaded pca_scale_matrix (det=%.4f) and mesh_scale=%.4g from %s\npca_scale_matrix:\n%s",
-                    np.linalg.det(pca_scale_matrix), mesh_scale_scalar, npz_candidate,
-                    np.array2string(pca_scale_matrix, precision=4, suppress_small=True),
-                )
+            for _p, _q, _f, _meta in poses_by_key.get(key, []):
+                if _p is not None and "pca_scale_matrix" in _meta:
+                    pca_scale_matrix = np.asarray(_meta["pca_scale_matrix"])
+                    mesh_scale_scalar = float(_meta.get("mesh_scale_scalar", 1.0))
+                    logging.info(
+                        "pca_scale_matrix (det=%.4f) mesh_scale=%.4g from key '%s'\n%s",
+                        np.linalg.det(pca_scale_matrix), mesh_scale_scalar, key,
+                        np.array2string(pca_scale_matrix, precision=4, suppress_small=True),
+                    )
+                    _scale_found = True
+                    break
+            if _scale_found:
                 break
-        else:
-            logging.warning("No ICP NPZ found in %s; using identity scale.", pose_tracker_dir)
+        if not _scale_found:
+            logging.warning("No pca_scale_matrix in pose meta; using identity scale.")
 
-        # Write a temp OBJ with the combined scale applied (same transform ICP uses).
+        # Write temp OBJ to /tmp to avoid polluting data directories.
         tmp_mesh = tempfile.NamedTemporaryFile(
-            mode='wb', dir=mesh_dir, suffix='_scaled.obj', delete=False
+            mode='wb', dir='/tmp', suffix='_scaled.obj', delete=False
         )
         tmp_mesh.close()
         scaled_mesh_path = _make_scaled_mesh_obj(
@@ -203,25 +202,6 @@ def main():
         widths = load_gripper_width_series(os.path.join(recording_dir, cfg.data_layout.gripper_widths))
         n_gripper_frames = len(widths)
 
-        # Load reconstructor poses — one NPZ file per camera key
-        tracker_paths = {
-            key: os.path.join(pose_tracker_dir, pose_tracker_pattern.format(key=key))
-            for key in pose_keys
-        }
-
-        poses_by_key = {}
-        n_tracker_frames = 0
-        for key in pose_keys:
-            kpath = tracker_paths[key]
-            logging.info("Loading reconstructor poses [%s]: %s", key, kpath)
-            kposes, kn = load_offline_tracker_poses(
-                kpath, [key],
-                camera_to_world=cam_to_robot,
-                rmse_reject_percentile=cfg.pose.rmse_reject_percentile,
-            )
-            poses_by_key.update(kposes)
-            n_tracker_frames = max(n_tracker_frames, kn)
-
         # Set up output folder
         out_dir = os.path.join(recording_root_from_traj(traj_path), cfg.output.dir)
         if cfg.output.overwrite and os.path.isdir(out_dir):
@@ -246,7 +226,7 @@ def main():
         }
 
         # load timestamps if available
-        timestamps_path = os.path.join(recording_root_from_traj(traj_path), cfg.data_data_layout.timestamps)
+        timestamps_path = os.path.join(recording_root_from_traj(traj_path), cfg.data_layout.timestamps)
         frame_dt = None
         timestamps = None  # ensure defined even if timestamps not found
 
@@ -362,7 +342,7 @@ def main():
         logging.info("End of trajectory reached.")
 
         # ---- Write manifest to NPZ ----
-        manifest_path = os.path.join(out_dir, "cam_renders_index.npz")
+        manifest_path = os.path.join(out_dir, "contact_depth_patches_index.npz")
 
         manifest_arrays = {
             "frame_idx": np.array(manifest["frame_idx"], dtype=np.int32),
@@ -373,7 +353,6 @@ def main():
             "icp_rmse": np.array(manifest["icp_rmse"], dtype=np.float32),
             "pose_success": np.array(manifest["pose_success"], dtype=bool),
         }
-        # Add camera string arrays as object dtype
         for cam_name, paths in manifest["rgb_paths"].items():
             manifest_arrays[f"rgb_{cam_name}"] = np.array(paths, dtype=object)
         for cam_name, paths in manifest["depth_paths"].items():

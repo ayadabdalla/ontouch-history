@@ -122,9 +122,9 @@ The scene XML (`simulation.xml`) must contain at minimum:
 |------|-------------|
 | `{cam}_{idx:06d}.png` | uint8 RGB render (H × W × 3) from each DIGIT camera |
 | `{cam}_{idx:06d}_depth.png` | uint16 depth render (H × W), values in millimetres |
-| `cam_renders_index.npz` | Index of all saved frames (see below) |
+| `contact_depth_patches_index.npz` | Index of all saved frames (see below) |
 
-**`cam_renders_index.npz` arrays** (all length N, aligned):
+**`contact_depth_patches_index.npz` arrays** (all length N, aligned):
 
 | Key | dtype | Description |
 |-----|-------|-------------|

@@ -11,7 +11,7 @@ Each data loader defines its own filesystem contract below. Discovery is decoupl
 
 The data loader is agnostic to how the raw data was collected. Any `DiscoveryProtocol`
 that returns `RecordingPaths` with `digit_right_dir`, `digit_left_dir`, and
-`cam_renders_dir` populated is a valid source.
+`contact_depth_patches_dir` populated is a valid source.
 
 ### Minimum required layout
 
@@ -21,10 +21,10 @@ Each `RecordingPaths` returned by discovery must point to:
 <root>/
 ├── digit_right_frames/     00000.png … 0000N.png   RIGHT DIGIT, BGR uint8, one per recording frame
 ├── digit_left_frames/      00000.png … 0000N.png   LEFT  DIGIT, BGR uint8, one per recording frame
-└── cam_renders/
+└── contact_depth_patches/
     ├── *cam_left*_*_depth.png     16-bit PNG, values in mm, one per rendered frame
     ├── *cam_right*_*_depth.png    16-bit PNG, values in mm, one per rendered frame
-    └── cam_renders_index.npz      must contain recording_frame_idx [M] (see below)
+    └── contact_depth_patches_index.npz      must contain recording_frame_idx [M] (see below)
 ```
 
 Everything else in the folder is ignored by the data loader.
@@ -39,7 +39,7 @@ Two independent frame counters exist per recording:
 **Render frame index** (0 … M-1) — sequential index over *saved* depth patches.
 M ≤ F because frames with no valid pose are skipped during rendering.
 
-`cam_renders_index.npz` must supply `recording_frame_idx[i]` so the data loader can look up
+`contact_depth_patches_index.npz` must supply `recording_frame_idx[i]` so the data loader can look up
 the DIGIT image that corresponds to render frame `i`.
 
 ### Camera / sensor side mapping

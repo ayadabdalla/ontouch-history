@@ -25,7 +25,7 @@ Each experiment produces one object folder. Its contents are built in three stag
 └── <object_name>_<N>/
     ├── recording_<unix_ts>.npz            ← raw recording (controller)
     └── extracted_recording_<unix_ts>/     ← extracted from NPZ (extract_dataset.py)
-        └── cam_renders/                   ← D2T depth patch renders — only for D2T dataset (gen_touched_depth_patch_real_to_sim.py)
+        └── contact_depth_patches/                   ← D2T depth patch renders — only for D2T dataset (gen_touched_depth_patch_real_to_sim.py)
 ```
 
 ### Raw Recording — `recording_<unix_ts>.npz`
@@ -83,10 +83,10 @@ extracted_recording_<unix_ts>/
 ├── rsD405_color_images/     00000.png …  (if RealSense D405 enabled)
 ├── rsD405_depth_data/       rsD405_depth_data.npy
 ├── rsD405_depth_scale/      rsD405_depth_scale.npy
-└── cam_renders/             see below  (D2T dataset only)
+└── contact_depth_patches/             see below  (D2T dataset only)
 ```
 
-### D2T Depth Patch Renders — `cam_renders/`
+### D2T Depth Patch Renders — `contact_depth_patches/`
 
 > Only present when building the Depth-to-Touch (D2T) dataset.
 
@@ -94,12 +94,12 @@ Added to the extracted recording by `gen_touched_depth_patch_real_to_sim.py`.
 **M** entries are saved (M ≤ F — frames with no valid ICP pose are skipped).
 
 ```
-cam_renders/
+contact_depth_patches/
 ├── cam_left_digit_<N:06d>.png
 ├── cam_left_digit_<N:06d>_depth.png    16-bit PNG, values in mm
 ├── cam_right_digit_<N:06d>.png
 ├── cam_right_digit_<N:06d>_depth.png   16-bit PNG, values in mm
-└── cam_renders_index.npz
+└── contact_depth_patches_index.npz
 ```
 
 #### Camera / sensor side mapping
@@ -110,7 +110,7 @@ cam_renders/
 | `digit_left_frames` (`DIGIT_SERIALS.left`)  | **LEFT**  finger | `cam_left_digit`  |
 
 
-#### `cam_renders_index.npz`
+#### `contact_depth_patches_index.npz`
 
 | field | dtype | description |
 |-------|-------|-------------|
