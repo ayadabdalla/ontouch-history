@@ -51,7 +51,9 @@ def _depth_to_turbo_rgb(norm01: np.ndarray) -> np.ndarray:
 
 
 def _rotate_180_np(img: np.ndarray) -> np.ndarray:
-    return np.ascontiguousarray(np.flip(np.flip(img, axis=0), axis=1))
+    # Physical DIGIT sensors are mounted upside-down: only the Y-axis is flipped.
+    # The X-axis is NOT flipped. Use flipud, not a full 180° rotation.
+    return np.ascontiguousarray(np.flipud(img))
 
 
 def _contact_indices(depth_paths: List[str], contact_max_m: float, far_clip_m: float) -> List[int]:
@@ -90,7 +92,7 @@ class D2TDataset(Dataset):
         require_both_contact: bool = True,
         subtract_background: bool = True,
         bg_frame: int = 3,
-        rotate_180: bool = False,
+        rotate_180: bool = True,
         use_colormap: bool = False,
         resize_to: Optional[Tuple[int, int]] = None,
         input_transform: Optional[T.Compose] = None,

@@ -172,7 +172,7 @@ def main():
         require_both_contact=args.require_both_contact,
         subtract_background=args.subtract_background,
         bg_frame=args.bg_frame,
-        rotate_180=False,
+        rotate_180=True,
         use_colormap=args.use_colormap,
         resize_to=tuple(args.resize),
     )
