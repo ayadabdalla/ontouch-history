@@ -372,6 +372,15 @@ def load_recording_metadata(recording_dir: Path) -> dict:
     return {}
 
 
+def load_best_frames(recording_dir: Path) -> dict:
+    """Load threed_object/best_frames.json; return dict (empty if file missing)."""
+    p = recording_dir / "threed_object" / "best_frames.json"
+    if p.exists():
+        with open(p) as fh:
+            return json.load(fh)
+    return {}
+
+
 def get_cameras(meta: dict, cfg) -> list:
     """Return the list of camera names to process for this recording."""
     if cfg.cameras is not None:
@@ -594,8 +603,8 @@ def run_camera_pipeline(
     # scale_matrix: pre-set from ref camera or computed locally at pca_scale_frame.
     scale_matrix: np.ndarray | None = shared_scale_matrix
     obs_extent:   float | None     = None  # PCA extent of this camera's observation [m]
-    valid_obs_count = 0  # count of valid observations seen so far
-    _PCA_SCALE_FRAME = int(cfg.get("pca_scale_frame", 5))  # compute PCA scale on the Nth valid observation (count, not 0-based index)
+    best_frames = load_best_frames(recording_dir)
+    _PCA_SCALE_FRAME = best_frames[cam_name]["frame_idx"] if cam_name in best_frames else int(cfg.get("pca_scale_frame", 5))  # first valid frame at or after this file index
     prev_R_icp: np.ndarray | None = None   # rotation from previous frame for warm-start
     warm_start_min_fitness = float(cfg.get("warm_start_min_fitness", 0.3))
 
@@ -674,24 +683,18 @@ def run_camera_pipeline(
                     continue
                 centroid = np.asarray(obs_pcd.points).mean(axis=0)
 
-        valid_obs_count += 1
-
-        # Compute obs_extent at the Nth valid obs; also compute scale locally
-        # if not shared from the reference camera.
-        if obs_extent is None and valid_obs_count == _PCA_SCALE_FRAME:
+        # Compute obs_extent at the first valid frame at or after _PCA_SCALE_FRAME;
+        # also compute scale locally if not shared from the reference camera.
+        if obs_extent is None and file_idx >= _PCA_SCALE_FRAME:
             obs_extent = pca_max_extent(obs_pcd)
             if scale_matrix is None:
-                obs_extents, _ = _pca_extents_and_axes(obs_pcd)
-                cad_extents, _ = _pca_extents_and_axes(cad_pcd)
-                _, scale_matrix = scale_cad_to_observation(cad_pcd, obs_pcd)
-                print(f"    PCA scale from valid frame #{_PCA_SCALE_FRAME} (file_idx={file_idx})")
-                print(f"    PCA extents  obs: {np.sort(obs_extents)[::-1]*1000}mm"
-                      f"  cad: {cad_extents*1000}mm")
-                per_axis = np.sort(obs_extents)[::-1] / cad_extents
-                print(f"    Per-axis scales: {np.round(per_axis, 4)}")
+                cad_extent = pca_max_extent(cad_pcd)
+                s = obs_extent / cad_extent
+                scale_matrix = s * np.eye(3)
+                print(f"    Isotropic scale from file_idx={file_idx}: {s:.4f}  "
+                      f"(obs={obs_extent*1000:.1f}mm  cad={cad_extent*1000:.1f}mm)")
             else:
-                print(f"    obs_extent from valid frame #{_PCA_SCALE_FRAME} "
-                      f"(file_idx={file_idx})  [scale shared from ref camera]")
+                print(f"    obs_extent from file_idx={file_idx}  [scale shared from ref camera]")
 
         # Wait until both scale_matrix and obs_extent are ready before running ICP.
         if scale_matrix is None or obs_extent is None:

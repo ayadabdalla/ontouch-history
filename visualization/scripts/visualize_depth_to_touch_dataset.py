@@ -9,6 +9,7 @@ cv2.namedWindow("Depth (Turbo)  |  Digit diff  |  Digit (signal)  |  Digit BG (r
 
 # make sure this import matches where you saved the dataset class
 from touch.dataset.d2t_dataset import D2TDataset
+from pathlib import Path
 
 def tensor_to_bgr_depth(x: torch.Tensor) -> np.ndarray:
     """
@@ -163,7 +164,8 @@ def online_view(ds: D2TDataset, max_show: int = 24) -> None:
 
 
 def main():
-    args = OmegaConf.load("conf/data_visualizer.yaml")
+    config_path = Path(__file__).parent.parent / "conf" / "data_visualizer.yaml"
+    args = OmegaConf.load(config_path)
     ds = D2TDataset(
         source=args.base,
         contact_max_m=args.contact_max_m,

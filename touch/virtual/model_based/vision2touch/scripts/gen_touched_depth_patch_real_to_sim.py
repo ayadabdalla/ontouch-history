@@ -47,8 +47,9 @@ def _make_scaled_mesh_obj(src_mesh_path: str, pca_scale_matrix: np.ndarray,
 
 
 # ------------------ config ------------------
-CFG_PATH = "config/gen_touched_depth_patch_real_to_sim.yaml"
-cfg = OmegaConf.load(CFG_PATH)
+cfg_dir = os.path.dirname(os.path.abspath(__file__))
+cfg_path = os.path.join(cfg_dir, "../depth_patch/config/gen_touched_depth_patch_real_to_sim.yaml")
+cfg = OmegaConf.load(cfg_path)
 # ------------------ main ------------------
 def _load_cam_to_robot(path):
     """Load a 4×4 camera-to-robot matrix from a .npy or .npz file."""
@@ -179,6 +180,7 @@ def main():
         scaled_mesh_path = _make_scaled_mesh_obj(
             src_mesh_path, pca_scale_matrix, mesh_scale_scalar, tmp_mesh.name
         )
+        breakpoint()  # for debugging: inspect variables before rendering
 
         # Initialize reusable depth patch renderer (per recording, as mesh differs)
         depth_renderer = DepthPatchRenderer(
