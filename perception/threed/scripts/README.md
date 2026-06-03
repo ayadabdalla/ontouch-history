@@ -46,3 +46,53 @@ A copy of the resolved config is saved alongside each NPZ as `<npz>.config.yaml`
 **2. `<recording_dir>/threed_object_poses/threed_object_poses.npy`**
 
 `List[Dict[cam_name, ObjectPoseResult]]` of length F (total recording frames). Same contract as the online controller — frames with no valid pose have an empty or absent camera entry in the dict. This file supersedes the live `threed_object_poses` written by the interactive controller.
+
+---
+
+# run_threed_object_poses.sh
+
+End-to-end pipeline that produces a vertex-colored SAM3D mesh and pose for the
+single clearest-view frame of each recording.
+
+```
+./run_threed_object_poses.sh [path/to/threed_object_poses.yaml]
+```
+
+Defaults to `../conf/threed_object_poses.yaml`. Edit `data_root`,
+`cams`, `pipeline_cfg`, and `skip_categories` there before running.
+
+## Prerequisites
+
+Each `extracted_recording_*/` must already have:
+
+| directory / file | produced by |
+|-----------------|-------------|
+| `{cam}_color_images/` | `touch/dataset/scripts/extract_dataset.py` |
+| `{cam}_depth_data/{cam}_depth_data.npy` | `touch/dataset/scripts/extract_dataset.py` |
+| `segmentation_masks/segmentation_masks.npy` | `extract_dataset.py` (live masks) or `run_sam2_offline.py` / `run_sam3_offline.py` (offline) |
+
+## Steps
+
+**Step 1 — Best-frame selection** (`retrieve_closest_frame_with_highest_n_per_camera.py`)
+
+Scores every frame per camera by distance-normalised mask coverage
+(`n_valid_pixels × mean_depth_metres²`) and writes the winning index to
+`threed_object/best_frames.json`. Skipped if that file already exists for a recording.
+
+**Step 2 — SAM3D inference + mesh export** (`sam3d_infer_collection_best_mesh.py`)
+
+Reads `best_frames.json`, runs SAM3D on that one frame, and saves the output.
+Skipped if `mesh.ply` already exists for a recording.
+
+## Output
+
+```
+extracted_recording_<unix_ts>/
+└── threed_object_poses/
+    └── {cam}/
+        ├── mesh.ply    vertex-colored triangle mesh (trimesh PLY)
+        └── pose.npz    translation, rotation, scale from SAM3D
+```
+
+`threed_object_poses/` is defined in [collection/README.md](../../../collection/README.md)
+as the canonical location for 3D object pose data derived from a recording.

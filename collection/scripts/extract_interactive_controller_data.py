@@ -604,7 +604,7 @@ def main():
         datefmt="%H:%M:%S",
     )
 
-    cfg = OmegaConf.load(Path(__file__).parent.parent / "conf" / "data_extraction.yaml")
+    cfg = OmegaConf.load(Path(__file__).parent.parent / "config" / "data_extraction.yaml")
     cfg = OmegaConf.merge(cfg, OmegaConf.from_cli())
     collection_dir = cfg.collection_dir
     overwrite = OmegaConf.select(cfg, "overwrite", default=True)
