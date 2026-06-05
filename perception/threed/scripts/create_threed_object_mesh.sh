@@ -3,7 +3,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CFG="${1:-$SCRIPT_DIR/../conf/create_threed_object_mesh.yaml}"
+CFG="${1:-$SCRIPT_DIR/../cfg/create_threed_object_mesh.yaml}"
 
 echo "=== Step 1/2: selecting best frames ==="
 python "$SCRIPT_DIR/retrieve_closest_frame_with_highest_n_per_camera.py" "$CFG"

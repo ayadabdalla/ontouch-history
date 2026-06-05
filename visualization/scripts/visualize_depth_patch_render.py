@@ -7,7 +7,7 @@ No X11/display needed. View in your local browser:
 VS Code Dev Containers forward the port automatically.
 For plain SSH: ssh -L 5000:localhost:5000 user@host, then open localhost:5000.
 
-Config is read from visualization/conf/data_visualizer.yaml.
+Config is read from visualization/cfg/data_visualizer.yaml.
 Relevant keys: base (recording dir), xml_path.
 """
 from __future__ import annotations

@@ -48,7 +48,7 @@ def _make_scaled_mesh_obj(src_mesh_path: str, pca_scale_matrix: np.ndarray,
 
 # ------------------ config ------------------
 cfg_dir = os.path.dirname(os.path.abspath(__file__))
-cfg_path = os.path.join(cfg_dir, "../depth_patch/config/gen_touched_depth_patch_real_to_sim.yaml")
+cfg_path = os.path.join(cfg_dir, "../cfg/render_d2t_contact_depth_patches.yaml")
 cfg = OmegaConf.load(cfg_path)
 # ------------------ main ------------------
 def _load_cam_to_robot(path):

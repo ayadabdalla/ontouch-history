@@ -692,7 +692,7 @@ def create_default_config(config_path: str):
             "gripper_max_width_m": 0.13,
         },
         "force_control": {
-            "sparsh_config_path": "",  # path/to/sparsh/config/force_estimation.yaml
+            "sparsh_config_path": "",  # path/to/sparsh/cfg/force_estimation.yaml
             "controller_parameters": {
                 "kp_slow": 0.0025,
                 "kp_fast": 4.0,

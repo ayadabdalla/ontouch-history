@@ -23,7 +23,7 @@ repository_directory = os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 T =np.load(f"{repository_directory}/data/realsense_D435/robotbase_camera_transform_realsense_D435_fr4.npy", allow_pickle=True) #TODO:: get from config file
 rs_camera = RealSenseCamera()
 # build config from yaml file
-config_path = f"{repository_directory}/conf/kalibr.yaml"
+config_path = f"{repository_directory}/cfg/kalibr.yaml"
 cfg = OmegaConf.load(config_path)
 rs_camera.initialize_stream("244222071045",cfg=cfg)
 rgb, depth, scale = rs_camera.get_aligned_rgbd()

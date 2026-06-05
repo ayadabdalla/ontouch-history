@@ -6,7 +6,7 @@ Outputs per-recording to {base_dir}/threed_object/{cam}/:
     mesh.ply   — vertex-colored mesh
     scale.npz  — mesh scale
 
-Config (touch/dataset/conf/threed_object_poses.yaml):
+Config (touch/dataset/cfg/threed_object_poses.yaml):
     data_root, cams, pipeline_cfg, skip_categories
 """
 import os

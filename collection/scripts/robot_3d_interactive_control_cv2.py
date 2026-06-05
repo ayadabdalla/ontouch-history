@@ -1950,9 +1950,9 @@ def main():
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
-    cfg = OmegaConf.load("collection/config/interactive_controller_cfg.yaml")
+    cfg = OmegaConf.load("collection/cfg/interactive_controller_cfg.yaml")
     controller = RobotInteractiveController(cfg=cfg)
-    sparsh_cfg = OmegaConf.load("touch/force/sparsh/config/force_estimation.yaml")
+    sparsh_cfg = OmegaConf.load("touch/force/sparsh/cfg/force_estimation.yaml")
     controller.run(sparsh_cfg)
 
 

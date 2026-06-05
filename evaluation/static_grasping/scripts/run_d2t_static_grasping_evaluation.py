@@ -1002,7 +1002,7 @@ def create_default_config(config_path: str):
             'height': 320
         },
         'force_control': {
-            'sparsh_config_path': '',  # path/to/sparsh/config/force_estimation.yaml
+            'sparsh_config_path': '',  # path/to/sparsh/cfg/force_estimation.yaml
             'contact_threshold_m': 0.04,
             'controller_parameters': {
                 'kp_slow': 0.0025,
