@@ -1,7 +1,7 @@
 import torch.nn as nn
 import torch
 
-from touch.virtual.model_based.vision2touch.models.base import D2TModel
+from touch.virtual.model_based.vision2touch.models.d2t.base import D2TModel
 
 
 class ConvBNReLU(nn.Module):

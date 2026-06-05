@@ -25,7 +25,7 @@ from tqdm import tqdm  # Add tqdm for progress bars
 # ---------- import your dataset (make sure the file is in PYTHONPATH) ----------
 from touch.dataset.d2t_dataset import D2TDataset
 from touch.virtual.model_based.vision2touch.utils.d2t_utils import ensure_dir, psnr, set_seed
-from touch.virtual.model_based.vision2touch.models.unet import UNet
+from touch.virtual.model_based.vision2touch.models.d2t import UNet
 
 import cv2
 import torch

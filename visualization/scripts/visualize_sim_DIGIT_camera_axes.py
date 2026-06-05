@@ -1,7 +1,7 @@
 """
-Camera orientation test — standalone minimal scene, no robot.
+Visualize simulated DIGIT camera axes — standalone minimal MuJoCo scene, no robot.
 
-Places a sphere at 5 world-space offsets relative to each DIGIT camera and
+Places a sphere at 5 world-space offsets relative to each simulated DIGIT camera and
 renders the depth image. Labels each tile with the world-space direction so
 you can directly read off: "world +X appears on which side of the image?"
 
@@ -9,16 +9,16 @@ The cameras use the exact same euler angles as in the robot XML:
   Left  camera: euler="1.5708 0 0"  (just Rx90 in world)
   Right camera: euler of right finger body (Ry180) composed with Rx90
 
-Saved to /tmp/orientation_test.png — open in VS Code.
+Saved to /tmp/sim_DIGIT_camera_axes.png — open in VS Code.
 
 Run:
-    /opt/ontouch/bin/python /ontouch/touch/virtual/model_based/vision2touch/scripts/orientation_test.py
+    /opt/ontouch/bin/python /ontouch/visualization/scripts/visualize_sim_DIGIT_camera_axes.py
 """
 import numpy as np
 import cv2
 import mujoco as mj
 
-OUTPUT       = "/tmp/orientation_test.png"
+OUTPUT       = "/tmp/sim_DIGIT_camera_axes.png"
 RENDER_W     = 240
 RENDER_H     = 320
 FOVY         = 60
@@ -51,7 +51,7 @@ CAMERAS = {
 def make_xml(cam_attr: dict) -> str:
     attr_str = " ".join(f'{k}="{v}"' for k, v in cam_attr.items())
     return f"""
-<mujoco model="orientation_test">
+<mujoco model="sim_digit_camera_axes">
   <compiler angle="radian"/>
   <option gravity="0 0 0"/>
   <visual>
@@ -109,11 +109,9 @@ for cam_label, cam_attr in CAMERAS.items():
     model = mj.MjModel.from_xml_string(xml)
     data  = mj.MjData(model)
 
-    # print camera world axes for reference
     mj.mj_forward(model, data)
     cam_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, "digit_cam")
     mat = data.cam_xmat[cam_id].reshape(3, 3)
-    # columns = local axes in world (R transforms local→world)
     print(f"\n{cam_label}")
     print(f"  right  (local +X in world) = {mat[:, 0].round(3)}")
     print(f"  up     (local +Y in world) = {mat[:, 1].round(3)}")

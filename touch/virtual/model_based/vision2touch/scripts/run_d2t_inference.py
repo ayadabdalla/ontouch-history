@@ -2,7 +2,7 @@
 Run Depth-to-Touch inference using a trained UNet checkpoint.
 
 Usage:
-    python D2T_inference.py
+    python run_d2t_inference.py
 
 Configure via: imagine2touch_session/cfg/inference_unet.yaml
 

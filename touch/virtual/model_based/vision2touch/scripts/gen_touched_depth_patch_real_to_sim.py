@@ -180,7 +180,6 @@ def main():
         scaled_mesh_path = _make_scaled_mesh_obj(
             src_mesh_path, pca_scale_matrix, mesh_scale_scalar, tmp_mesh.name
         )
-        breakpoint()  # for debugging: inspect variables before rendering
 
         # Initialize reusable depth patch renderer (per recording, as mesh differs)
         depth_renderer = DepthPatchRenderer(

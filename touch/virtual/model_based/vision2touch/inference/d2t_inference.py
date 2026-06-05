@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torchvision import utils as vutils
 
-from touch.virtual.model_based.vision2touch.models import ARCH_REGISTRY, D2TModel
+from touch.virtual.model_based.vision2touch.models.d2t import ARCH_REGISTRY, D2TModel
 from touch.virtual.model_based.vision2touch.utils.d2t_utils import ensure_dir
 
 

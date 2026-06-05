@@ -1,9 +1,9 @@
 #!/bin/bash
-# Usage: ./run_threed_object_poses.sh [path/to/threed_object_poses.yaml]
+# Usage: ./create_threed_object_mesh.sh [path/to/create_threed_object_mesh.yaml]
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CFG="${1:-$SCRIPT_DIR/../conf/threed_object_poses.yaml}"
+CFG="${1:-$SCRIPT_DIR/../conf/create_threed_object_mesh.yaml}"
 
 echo "=== Step 1/2: selecting best frames ==="
 python "$SCRIPT_DIR/retrieve_closest_frame_with_highest_n_per_camera.py" "$CFG"

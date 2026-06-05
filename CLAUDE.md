@@ -204,7 +204,7 @@ touch/virtual/model_based/vision2touch/   D2T pipeline (depth → predicted tact
   ├── models/unet.py                     UNet(D2TModel) — ConvBNReLU, DoubleConv, UNet
   ├── inference/d2t_inference.py         D2TInference (arch-agnostic: loads via ARCH_REGISTRY, predict/predict_numpy/predict_loader)
   ├── utils/d2t_utils.py                 set_seed, ensure_dir, psnr (shared training + eval utilities)
-  └── scripts/                           D2T_inference.py, train_unet.py, gen_touched_depth_patch_real_to_sim.py
+  └── scripts/                           run_d2t_inference.py, train_unet.py, gen_touched_depth_patch_real_to_sim.py
 touch/force/sparsh/
   force_estimator.py                   SparshForceEstimator — loads Sparsh ForceFieldModule, runs force-field prediction
   digit_force_estimation.py            SparshForceController — multi-sensor PD controller using Sparsh force estimates
