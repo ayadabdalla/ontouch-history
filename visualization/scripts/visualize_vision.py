@@ -173,7 +173,11 @@ if __name__ == "__main__":
     iters, n_frames = [], 0
     for recording in recordings:
         if segmentation_npy:
-            n, it = setup_segmentation_overlays(recording, segmentation_npy, color_images_folders, camera, overlay_alpha)
+            try:
+                n, it = setup_segmentation_overlays(recording, segmentation_npy, color_images_folders, camera, overlay_alpha)
+            except FileNotFoundError as e:
+                print(f"Skipping {recording}: {e}")
+                continue
         else:
             images, images_paths = load_images_from_folder(recording / cfg.images_folder)
             n = len(images)
