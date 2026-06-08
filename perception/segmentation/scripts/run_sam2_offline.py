@@ -574,7 +574,7 @@ def run_single(predictor: "SAM2OfflinePredictor", run: dict, loss_threshold: int
 # Entry point
 # ──────────────────────────────────────────────────────────────────────────────
 def main():
-    cfg_path = Path(__file__).parent.parent / "config" / "run_sam2_offline.yaml"
+    cfg_path = Path(__file__).parent.parent / "cfg" / "run_sam2_offline.yaml"
     cfg = OmegaConf.load(cfg_path)
     cfg = OmegaConf.merge(cfg, OmegaConf.from_cli())
 

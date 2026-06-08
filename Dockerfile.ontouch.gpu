@@ -96,6 +96,16 @@ RUN --mount=type=ssh,uid=$USER_UID bash -c \
 #     && TORCH_CUDA_ARCH_LIST="8.6" pip install --no-build-isolation \
 #        git+https://github.com/NVIDIAGameWorks/kaolin.git
 
+## sam3
+# git clone https://github.com/facebookresearch/sam3.git
+# cd sam3
+# pip install -e .
+# pip install pycocotools
+# login to huggingface
+# pip install huggingface-hub
+# pip install -U "huggingface_hub[cli]"
+# hf auth login --token YOUR_TOKEN
+
 # ── Copy source last so pip layers above stay cached on code-only changes ─────
 COPY --chown=$USERNAME:$USERNAME . /ontouch
 RUN pip install -e /ontouch

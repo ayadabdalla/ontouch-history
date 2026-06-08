@@ -159,7 +159,7 @@ def setup_segmentation_overlays(base_path, npy_rel_path, color_folders, camera_f
 
 
 if __name__ == "__main__":
-    cfg = OmegaConf.load(Path(__file__).parent.parent / "conf" / "data_visualizer.yaml")
+    cfg = OmegaConf.load(Path(__file__).parent.parent / "cfg" / "data_visualizer.yaml")
     cfg = OmegaConf.merge(cfg, OmegaConf.from_cli())
 
     recordings = _find_recordings(Path(cfg.base))

@@ -244,7 +244,7 @@ def detect_lost_frames(
 # ──────────────────────────────────────────────────────────────────────────────
 # Run discovery
 # ──────────────────────────────────────────────────────────────────────────────
-def discover_recordings(cfg) -> list[dict]:
+def discover_recordings(cfg, overwrite=False) -> list[dict]:
     """
     Traverse the filesystem under ``cfg.input_base`` to build a flat list of
     segmentation runs.
@@ -266,6 +266,11 @@ def discover_recordings(cfg) -> list[dict]:
           "label":        human-readable "{type}/{instance}/{recording}/{camera}",
         }
 
+    ``overwrite`` may be:
+      False                 — skip runs whose output already exists (default)
+      True                  — re-run everything
+      list[str]             — re-run only the listed camera names (e.g. ["orbbec"])
+
     ``cfg.objects`` is a list of ``{name, prompt}`` dicts. When null, all
     subdirectories of ``input_base`` are visited and ``cfg.text_prompt`` is
     used as the prompt (null → interactive per run).
@@ -280,13 +285,19 @@ def discover_recordings(cfg) -> list[dict]:
         # Scan all subdirectories; fall back to the global text_prompt.
         global_prompt = OmegaConf.select(cfg, "text_prompt", default=None)
         obj_entries = [
-            (p, global_prompt) for p in sorted(input_base.iterdir()) if p.is_dir()
+            (p, global_prompt, set(), None) for p in sorted(input_base.iterdir()) if p.is_dir()
         ]
     else:
-        obj_entries = [(input_base / obj.name, obj.prompt) for obj in objects_cfg]
+        obj_entries = []
+        for obj in objects_cfg:
+            skip_raw = OmegaConf.select(obj, "skip_instances", default=None)
+            skip_set: set = set(skip_raw) if skip_raw else set()
+            inst_raw = OmegaConf.select(obj, "instances", default=None)
+            allowed: set | None = set(inst_raw) if inst_raw is not None else None
+            obj_entries.append((input_base / obj.name, obj.prompt, skip_set, allowed))
 
     runs: list[dict] = []
-    for obj_dir, obj_prompt in obj_entries:
+    for obj_dir, obj_prompt, skip_instances, allowed_instances in obj_entries:
         if not obj_dir.is_dir():
             print(f"WARNING: object dir not found, skipping: {obj_dir}")
             continue
@@ -296,8 +307,18 @@ def discover_recordings(cfg) -> list[dict]:
         instance_dirs = sorted(
             p for p in obj_dir.iterdir()
             if p.is_dir() and p.name.startswith(f"{obj_type}_")
+            and (allowed_instances is None or p.name in allowed_instances)
         )
         for inst_dir in instance_dirs:
+            inst_suffix = inst_dir.name[len(obj_type) + 1:]  # "3" from "berry_3"
+            try:
+                inst_num = int(inst_suffix)
+            except ValueError:
+                inst_num = None
+            if inst_dir.name in skip_instances or inst_suffix in skip_instances or inst_num in skip_instances:
+                print(f"SKIP (skip_instances): {obj_type}/{inst_dir.name}")
+                continue
+
             # Each instance has one or more extracted_recording_* subdirectories.
             recording_dirs = sorted(
                 p for p in inst_dir.iterdir()
@@ -314,6 +335,16 @@ def discover_recordings(cfg) -> list[dict]:
                     if not input_path.is_dir():
                         print(f"SKIP (no input): {label}")
                         continue
+
+                    cam_overwrite = (
+                        overwrite if isinstance(overwrite, bool)
+                        else cam.name in list(overwrite)
+                    )
+                    if not cam_overwrite:
+                        cam_done = masks_dir.is_dir() and any(masks_dir.iterdir())
+                        if cam_done:
+                            print(f"SKIP (already done): {label}")
+                            continue
 
                     runs.append({
                         "input":        str(input_path),
@@ -498,16 +529,36 @@ def run_single(
 # ──────────────────────────────────────────────────────────────────────────────
 # Entry point
 # ──────────────────────────────────────────────────────────────────────────────
+def clear_existing_masks(runs: list[dict]) -> None:
+    """Delete segmentation_masks.npy and per-camera output dirs for all recordings in runs."""
+    import shutil
+    seen_npy_dirs: set[str] = set()
+    for run in runs:
+        npy_path = Path(run["npy_dir"]) / "segmentation_masks.npy"
+        if run["npy_dir"] not in seen_npy_dirs:
+            seen_npy_dirs.add(run["npy_dir"])
+            if npy_path.exists():
+                npy_path.unlink()
+                print(f"Deleted: {npy_path}")
+        out_dir = Path(run["output"])
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+            print(f"Deleted: {out_dir}")
+
+
 def main():
-    cfg_path = Path(__file__).parent.parent / "config" / "run_sam3_offline.yaml"
+    cfg_path = Path(__file__).parent.parent / "cfg" / "run_sam3_offline.yaml"
     cfg = OmegaConf.load(cfg_path)
     cfg = OmegaConf.merge(cfg, OmegaConf.from_cli())
 
     loss_threshold: int  = OmegaConf.select(cfg, "loss_threshold", default=0)
     save_overlays_flag: bool = bool(OmegaConf.select(cfg, "save_overlays", default=True))
     on_loss: str         = OmegaConf.select(cfg, "on_loss", default="interactive")
+    overwrite = OmegaConf.select(cfg, "overwrite", default=False)
+    if not isinstance(overwrite, bool):
+        overwrite = list(overwrite)
 
-    runs = discover_recordings(cfg)
+    runs = discover_recordings(cfg, overwrite=overwrite)
     if not runs:
         print("No valid runs discovered — check input_base, objects, and cameras in the config.")
         sys.exit(1)
@@ -515,6 +566,10 @@ def main():
     print(f"\nDiscovered {len(runs)} run(s):")
     for i, r in enumerate(runs):
         print(f"  [{i+1:3d}] {r['label']}")
+
+    if overwrite is True or (isinstance(overwrite, list) and overwrite):
+        print("\nClearing existing masks (overwrite=true)...")
+        clear_existing_masks(runs)
 
     predictor = SAM3OfflinePredictor()
 
