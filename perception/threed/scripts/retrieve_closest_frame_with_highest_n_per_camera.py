@@ -39,6 +39,7 @@ _DEFAULT_CFG = os.path.join(os.path.dirname(__file__), "..", "conf", "threed_obj
 cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
 
 DATA_ROOT = cfg.data_root
+OVERWRITE = bool(OmegaConf.select(cfg, "overwrite", default=False))
 OUTPUT_SUBDIR = "threed_object"
 
 # Among frames whose normalised score is within this fraction of the best,
@@ -93,6 +94,8 @@ def compute_scores(masks: np.ndarray, depth_all: np.ndarray, depth_scales) -> np
     N = len(masks)
     scores = np.zeros(N, dtype=np.float64)
     for t in range(N):
+        if masks[t] is None:
+            continue
         binary = masks[t] > 0
         if not binary.any():
             continue
@@ -125,7 +128,7 @@ def process_recording(rec_dir: str) -> None:
         for frame_dict in raw:
             for cam, mask in frame_dict.items():
                 masks_dict.setdefault(cam, []).append(mask)
-        masks_dict = {cam: np.array(frames) for cam, frames in masks_dict.items()}
+        masks_dict = {cam: np.array(frames, dtype=object) for cam, frames in masks_dict.items()}
 
     out_dir = os.path.join(rec_dir, OUTPUT_SUBDIR)
     os.makedirs(out_dir, exist_ok=True)
@@ -157,7 +160,7 @@ def process_recording(rec_dir: str) -> None:
         else:
             scores = np.array([float((m > 0).sum()) for m in masks])
 
-        raw_n_all = np.array([(m > 0).sum() for m in masks], dtype=np.int64)
+        raw_n_all = np.array([0 if m is None else int((m > 0).sum()) for m in masks], dtype=np.int64)
 
         # Among frames with score within CLOSE_SCORE_FRACTION of the best,
         # prefer the closest perspective (highest raw pixel count).
@@ -205,7 +208,7 @@ def main():
             print(f"[skip] category excluded: {rec_dir}")
             continue
         out_dir = os.path.join(rec_dir, OUTPUT_SUBDIR)
-        if os.path.exists(os.path.join(out_dir, "best_frames.json")):
+        if not OVERWRITE and os.path.exists(os.path.join(out_dir, "best_frames.json")):
             print(f"[skip] already done: {rec_dir}")
             continue
         print(f"Processing: {rec_dir}")

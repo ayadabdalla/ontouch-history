@@ -33,7 +33,7 @@ _DEPTH_SCALE = {
 }
 
 _DEFAULT_CFG_PATH = (
-    Path(__file__).parents[2] / "collection" / "config" / "interactive_controller_cfg.yaml"
+    Path(__file__).parents[2] / "collection" / "cfg" / "interactive_controller_cfg.yaml"
 )
 
 

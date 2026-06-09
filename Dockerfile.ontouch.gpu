@@ -24,7 +24,7 @@ RUN apt-get install -y software-properties-common
 RUN add-apt-repository ppa:deadsnakes/ppa
 RUN apt-get update && apt-get install -y \
     python3.12 python3.12-venv python3.12-dev python3-pip \
-    curl git cmake \
+    curl git cmake htop nvtop \
     liblz4-dev \
     libgl1-mesa-dev libglib2.0-0 \
     libsm6 libxrender1 libxext6 \
@@ -105,6 +105,9 @@ RUN --mount=type=ssh,uid=$USER_UID bash -c \
 # pip install huggingface-hub
 # pip install -U "huggingface_hub[cli]"
 # hf auth login --token YOUR_TOKEN
+
+# to fix sam3d after installing sam3
+#  pip install transformers -U
 
 # ── Copy source last so pip layers above stay cached on code-only changes ─────
 COPY --chown=$USERNAME:$USERNAME . /ontouch

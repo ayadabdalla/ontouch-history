@@ -151,7 +151,7 @@ class SAM3OfflinePredictor:
 # ──────────────────────────────────────────────────────────────────────────────
 # Saving helpers
 # ──────────────────────────────────────────────────────────────────────────────
-def save_masks_npy(masks: dict[int, np.ndarray], npy_dir: str, camera_name: str, n_frames: int):
+def save_masks_npy(masks: dict[int, np.ndarray], npy_dir: str, camera_name: str, n_frames: int, empty_only: bool = False):
     """Append/update this camera's masks in segmentation_masks.npy.
 
     Canonical format
@@ -187,7 +187,10 @@ def save_masks_npy(masks: dict[int, np.ndarray], npy_dir: str, camera_name: str,
         frame_dicts = [{} for _ in range(n_frames)]
 
     for frame_idx in range(n_frames):
-        frame_dicts[frame_idx][camera_name] = masks.get(frame_idx)
+        if frame_idx in masks:
+            frame_dicts[frame_idx][camera_name] = masks[frame_idx]
+        elif not empty_only:
+            frame_dicts[frame_idx][camera_name] = None
 
     np.save(npy_path, np.array(frame_dicts, dtype=object))
     print(f"Saved masks for '{camera_name}' ({len(masks)}/{n_frames} frames) → {npy_path}")
@@ -336,10 +339,21 @@ def discover_recordings(cfg, overwrite=False) -> list[dict]:
                         print(f"SKIP (no input): {label}")
                         continue
 
-                    cam_overwrite = (
-                        overwrite if isinstance(overwrite, bool)
-                        else cam.name in list(overwrite)
-                    )
+                    if overwrite == "empty":
+                        _npy = npy_dir / "segmentation_masks.npy"
+                        if _npy.exists():
+                            _data = np.load(_npy, allow_pickle=True)
+                            cam_overwrite = any(
+                                d.get(cam.name) is None or int(np.asarray(d[cam.name]).sum()) == 0
+                                for d in _data
+                            )
+                        else:
+                            cam_overwrite = True
+                    else:
+                        cam_overwrite = (
+                            overwrite if isinstance(overwrite, bool)
+                            else cam.name in list(overwrite)
+                        )
                     if not cam_overwrite:
                         cam_done = masks_dir.is_dir() and any(masks_dir.iterdir())
                         if cam_done:
@@ -412,6 +426,7 @@ def run_single(
     loss_threshold: int,
     save_overlays_flag: bool,
     on_loss: str,
+    empty_only: bool = False,
 ):
     input_path: str  = run["input"]
     output_path: str = run["output"]
@@ -458,14 +473,8 @@ def run_single(
                 None,
             )
             if next_valid is None:
-                next_try = last_prompt_idx + 30
-                if next_try >= n_frames:
-                    print(f"  Prompt at frame {last_prompt_idx}: no mask found anywhere in sequence — skipping run.")
-                    return
-                print(f"  Prompt at frame {last_prompt_idx}: no mask in current run — retrying with prompt at frame {next_try}.")
-                prompts[-1] = (next_try, last_prompt_text)
-                segment_start = next_try
-                continue
+                print(f"  Prompt at frame {last_prompt_idx}: no mask found anywhere in sequence — skipping run.")
+                return
             print(f"  Prompt at frame {last_prompt_idx}: no mask — retrying with prompt at frame {next_valid}.")
             prompts[-1] = (next_valid, last_prompt_text)
             segment_start = next_valid
@@ -519,18 +528,34 @@ def run_single(
             break
 
     n_frames = len(frame_paths) if frame_paths else (max(accumulated_masks.keys()) + 1 if accumulated_masks else 0)
+
+    if empty_only:
+        npy_path = Path(run["npy_dir"]) / "segmentation_masks.npy"
+        if npy_path.exists():
+            existing = np.load(npy_path, allow_pickle=True)
+            accumulated_masks = {
+                fi: mask for fi, mask in accumulated_masks.items()
+                if fi >= len(existing)
+                or existing[fi].get(camera_name) is None
+                or int(np.asarray(existing[fi][camera_name]).sum()) == 0
+            }
+
     save_masks(accumulated_masks, frame_paths, output_path)
     if save_overlays_flag and frame_paths:
         save_overlays(accumulated_masks, frame_paths, output_path)
     if accumulated_masks:
-        save_masks_npy(accumulated_masks, run["npy_dir"], camera_name, n_frames)
+        save_masks_npy(accumulated_masks, run["npy_dir"], camera_name, n_frames, empty_only=empty_only)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Entry point
 # ──────────────────────────────────────────────────────────────────────────────
-def clear_existing_masks(runs: list[dict]) -> None:
-    """Delete segmentation_masks.npy and per-camera output dirs for all recordings in runs."""
+def clear_existing_masks(runs: list[dict], camera_names: list[str] | None = None) -> None:
+    """Delete mask outputs for the given runs.
+
+    camera_names=None  — delete the whole segmentation_masks.npy.
+    camera_names=[...] — null out only those camera keys inside the .npy.
+    """
     import shutil
     seen_npy_dirs: set[str] = set()
     for run in runs:
@@ -538,8 +563,18 @@ def clear_existing_masks(runs: list[dict]) -> None:
         if run["npy_dir"] not in seen_npy_dirs:
             seen_npy_dirs.add(run["npy_dir"])
             if npy_path.exists():
-                npy_path.unlink()
-                print(f"Deleted: {npy_path}")
+                if camera_names is None:
+                    npy_path.unlink()
+                    print(f"Deleted: {npy_path}")
+                else:
+                    data = np.load(npy_path, allow_pickle=True)
+                    frame_dicts = [dict(d) for d in data]
+                    for d in frame_dicts:
+                        for cam in camera_names:
+                            if cam in d:
+                                d[cam] = None
+                    np.save(npy_path, np.array(frame_dicts, dtype=object))
+                    print(f"Cleared camera(s) {camera_names} in: {npy_path}")
         out_dir = Path(run["output"])
         if out_dir.exists():
             shutil.rmtree(out_dir)
@@ -555,7 +590,7 @@ def main():
     save_overlays_flag: bool = bool(OmegaConf.select(cfg, "save_overlays", default=True))
     on_loss: str         = OmegaConf.select(cfg, "on_loss", default="interactive")
     overwrite = OmegaConf.select(cfg, "overwrite", default=False)
-    if not isinstance(overwrite, bool):
+    if not isinstance(overwrite, bool) and overwrite != "empty":
         overwrite = list(overwrite)
 
     runs = discover_recordings(cfg, overwrite=overwrite)
@@ -568,8 +603,9 @@ def main():
         print(f"  [{i+1:3d}] {r['label']}")
 
     if overwrite is True or (isinstance(overwrite, list) and overwrite):
-        print("\nClearing existing masks (overwrite=true)...")
-        clear_existing_masks(runs)
+        print("\nClearing existing masks...")
+        camera_names = overwrite if isinstance(overwrite, list) else None
+        clear_existing_masks(runs, camera_names=camera_names)
 
     predictor = SAM3OfflinePredictor()
 
@@ -580,7 +616,7 @@ def main():
         print(f"  Output: {run['output']}")
         print(f"{'='*60}")
         try:
-            run_single(predictor, run, loss_threshold, save_overlays_flag, on_loss)
+            run_single(predictor, run, loss_threshold, save_overlays_flag, on_loss, empty_only=(overwrite == "empty"))
         except Exception as exc:
             traceback.print_exc()
             print(f"ERROR: {exc} — skipping this run.")

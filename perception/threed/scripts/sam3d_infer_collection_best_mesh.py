@@ -6,8 +6,8 @@ Outputs per-recording to {base_dir}/threed_object/{cam}/:
     mesh.ply   — vertex-colored mesh
     scale.npz  — mesh scale
 
-Config (touch/dataset/cfg/threed_object_poses.yaml):
-    data_root, cams, pipeline_cfg, skip_categories
+Config (touch/dataset/cfg/create_threed_object_mesh.yaml):
+    data_root, cams, pipeline_cfg, skip_categories, overwrite
 """
 import os
 import sys
@@ -23,7 +23,7 @@ from perception.threed.sam3d_utils import (
 )
 
 _DEFAULT_CFG = os.path.join(
-    os.path.dirname(__file__), "..", "..", "touch", "dataset", "conf", "threed_object_poses.yaml"
+    os.path.dirname(__file__), "..", "cfg", "create_threed_object_mesh.yaml"
 )
 cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
 
@@ -31,6 +31,7 @@ DATA_ROOT       = cfg.data_root
 CAMS            = list(OmegaConf.to_container(cfg.cams, resolve=True))
 PIPELINE_CFG    = cfg.pipeline_cfg
 SKIP_CATEGORIES = set(OmegaConf.to_container(cfg.skip_categories, resolve=True))
+OVERWRITE       = bool(OmegaConf.select(cfg, "overwrite", default=False))
 
 sam3d_per_cam = {}
 for cam in CAMS:
@@ -57,7 +58,7 @@ for base_dir in find_extracted_dirs(DATA_ROOT):
 
         out_dir  = os.path.join(base_dir, "threed_object", cam)
         ply_path = os.path.join(out_dir, "mesh.ply")
-        if os.path.exists(ply_path):
+        if not OVERWRITE and os.path.exists(ply_path):
             skipped += 1
             continue
 

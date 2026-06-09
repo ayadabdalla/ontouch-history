@@ -944,6 +944,25 @@ def run_pipeline(cfg):
 
         _write_threed_object_poses(rec_dir, cameras, cfg)
 
+        # Save a config snapshot so hyperparameters are traceable.
+        threed_out_dir = rec_dir / "threed_object"
+        if threed_out_dir.exists():
+            cfg_snap = threed_out_dir / "icp_config.yaml"
+            OmegaConf.save(cfg, str(cfg_snap))
+            print(f"  Saved ICP config → {cfg_snap}")
+
+        # Remove intermediate per-camera NPZ files.
+        icp_dir = rec_dir / cfg.output_subdir
+        for cam_name in cameras:
+            npz = icp_dir / cfg.output_pattern.format(camera=cam_name)
+            if npz.exists():
+                npz.unlink()
+                print(f"  Deleted intermediate: {npz.name}")
+        try:
+            icp_dir.rmdir()
+        except OSError:
+            pass
+
     print(f"\n{'='*60}")
     print("Done.")
 
