@@ -74,7 +74,7 @@ Selects the best frames from each recording and runs SAM3D inference to
 produce a colored PLY mesh for each camera. Two sub-steps run automatically:
 
 1. `retrieve_closest_frame_with_highest_n_per_camera.py` — picks the reference frame
-2. `sam3d_infer_collection_best_mesh.py` — runs SAM3D and exports the mesh
+2. `sam3d/sam3d_infer_collection_best_mesh.py` — runs SAM3D and exports the mesh
 
 ### Config keys to edit
 

@@ -79,7 +79,7 @@ Scores every frame per camera by distance-normalised mask coverage
 (`n_valid_pixels × mean_depth_metres²`) and writes the winning index to
 `threed_object/best_frames.json`. Skipped if that file already exists for a recording.
 
-**Step 2 — SAM3D inference + mesh export** (`sam3d_infer_collection_best_mesh.py`)
+**Step 2 — SAM3D inference + mesh export** (`sam3d/sam3d_infer_collection_best_mesh.py`)
 
 Reads `best_frames.json`, runs SAM3D on that one frame, and saves the output.
 Skipped if `mesh.ply` already exists for a recording.

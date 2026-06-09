@@ -236,7 +236,8 @@ perception/threed/
   o3d_utils.py                          ContinuousO3DViewer, pick_reference_indices
   sam3d_utils.py                        SAM3D helper utilities
   scripts/                              icp_track_recordings, measure_object, reconstruct_object_multiview,
-                                          record_conical_scan, sam3d_* batch scripts
+                                          record_conical_scan
+  scripts/sam3d/                        sam3d_* batch scripts (infer, export, merge variants)
 perception/feature_matching/
   roma.py                               RoMaMatcher (FeatureMatcherInterface — pairwise use)
   roma_session.py                       RoMaSession (interactive: click UI, push to CoTracker)

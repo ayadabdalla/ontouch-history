@@ -10,4 +10,4 @@ python "$SCRIPT_DIR/retrieve_closest_frame_with_highest_n_per_camera.py" "$CFG"
 
 echo ""
 echo "=== Step 2/2: SAM3D inference + colored mesh ==="
-python "$SCRIPT_DIR/sam3d_infer_collection_best_mesh.py" "$CFG"
+python "$SCRIPT_DIR/sam3d/sam3d_infer_collection_best_mesh.py" "$CFG"
