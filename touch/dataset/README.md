@@ -1,6 +1,8 @@
 # OnTouch Datasets
 
-Each data loader defines its own filesystem contract below. Discovery is decoupled from the data loaders via `DiscoveryProtocol` / `RecordingPaths` — see `touch/dataset/discovery.py`. A concrete collection source for data loaders is the interactive controller; see [collection/README.md](../../collection/README.md) for its full data contract.
+Each dataset defines its own filesystem contract below. Discovery is decoupled from the dataset via `DiscoveryProtocol` / `RecordingPaths` — see `touch/dataset/discovery.py`. A concrete collection source for dataset loaders is the interactive controller; see [collection/README.md](../../collection/README.md) for its full data contract.
+
+To generate data that conforms to these contracts from the interactive controller example, see [d2t_data_preparation.md](d2t_data_preparation.md).
 
 ---
 

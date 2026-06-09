@@ -968,7 +968,7 @@ def run_pipeline(cfg):
 
 
 if __name__ == "__main__":
-    cfg_path = Path(__file__).parent.parent / "conf" / "icp_track_recordings.yaml"
+    cfg_path = Path(__file__).parent.parent / "cfg" / "icp_track_recordings.yaml"
     cfg = OmegaConf.load(str(cfg_path))
     print(OmegaConf.to_yaml(cfg))
     run_pipeline(cfg)

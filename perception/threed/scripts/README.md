@@ -1,10 +1,10 @@
-# icp_track_recordings
+# threed_icp_track_object_offline.py
 
 Offline ICP-based object pose tracking — supports different objects, multi-camera views.
 
 It depends on segmentation — masks must already exist. For each camera in a recording, the masked depth is back-projected to a point cloud and aligned to a CAD/mesh model via ICP, producing a 4×4 pose per frame in camera frame (and optionally robot frame).
 
-Config is loaded from `../conf/icp_track_recordings.yaml`.
+Config is loaded from `../cfg/icp_track_recordings.yaml`.
 
 ## Input
 
@@ -25,40 +25,27 @@ After loading, the script additionally auto-fits the CAD point cloud to the obse
 
 ## Output
 
-Two files per recording:
+Two files written to `<recording_dir>/threed_object/`:
 
-**1. Per-camera NPZ** at `<recording_dir>/<output_subdir>/<camera>_object_pose.npz`:
+**`threed_object.npy`** — `List[Dict[cam_name, ObjectPoseResult]]` of length F (total recording
+frames). Same contract as the online controller — frames with no valid pose have an empty or absent
+camera entry in the dict. This file supersedes the live `threed_object_poses` written by the
+interactive controller.
 
-| Key | Shape | Description |
-|-----|-------|-------------|
-| `T_camera_from_cad` | (N,4,4) | pose per frame in camera frame |
-| `T_robot_from_cad` | (N,4,4) | pose per frame in robot frame *(optional)* |
-| `centroid_in_camera` | (N,3) | object centroid in camera frame |
-| `icp_fitness` | (N,) | ICP fitness score per frame |
-| `icp_rmse` | (N,) | ICP inlier RMSE per frame |
-| `frame_idx` | (N,) | original frame index in the file list |
-| `mesh_path` | str | mesh file used |
-| `cad_centroid_in_mesh_frame` | (3,) | mesh centroid before centering |
-| `cam2robot` | (4,4) | camera-to-robot extrinsic used *(optional)* |
-
-A copy of the resolved config is saved alongside each NPZ as `<npz>.config.yaml`.
-
-**2. `<recording_dir>/threed_object_poses/threed_object_poses.npy`**
-
-`List[Dict[cam_name, ObjectPoseResult]]` of length F (total recording frames). Same contract as the online controller — frames with no valid pose have an empty or absent camera entry in the dict. This file supersedes the live `threed_object_poses` written by the interactive controller.
+**`icp_config.yaml`** — copy of the resolved config, so hyperparameters are traceable per recording.
 
 ---
 
-# run_threed_object_poses.sh
+# create_threed_object_mesh.sh
 
-End-to-end pipeline that produces a vertex-colored SAM3D mesh and pose for the
+End-to-end pipeline that produces a vertex-colored SAM3D mesh and scale for the
 single clearest-view frame of each recording.
 
 ```
-./run_threed_object_poses.sh [path/to/threed_object_poses.yaml]
+./create_threed_object_mesh.sh [path/to/create_threed_object_mesh.yaml]
 ```
 
-Defaults to `../conf/threed_object_poses.yaml`. Edit `data_root`,
+Defaults to `../cfg/create_threed_object_mesh.yaml`. Edit `data_root`,
 `cams`, `pipeline_cfg`, and `skip_categories` there before running.
 
 ## Prerequisites
@@ -88,11 +75,9 @@ Skipped if `mesh.ply` already exists for a recording.
 
 ```
 extracted_recording_<unix_ts>/
-└── threed_object_poses/
+└── threed_object/
+    ├── best_frames.json    frame index + score per camera (Step 1)
     └── {cam}/
         ├── mesh.ply    vertex-colored triangle mesh (trimesh PLY)
-        └── pose.npz    translation, rotation, scale from SAM3D
+        └── scale.npz   mesh scale from SAM3D
 ```
-
-`threed_object_poses/` is defined in [collection/README.md](../../../collection/README.md)
-as the canonical location for 3D object pose data derived from a recording.

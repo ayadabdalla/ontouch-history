@@ -35,7 +35,7 @@ import cv2
 import numpy as np
 from omegaconf import OmegaConf
 
-_DEFAULT_CFG = os.path.join(os.path.dirname(__file__), "..", "conf", "threed_object_poses.yaml")
+_DEFAULT_CFG = os.path.join(os.path.dirname(__file__), "..", "cfg", "create_threed_object_mesh.yaml")
 cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
 
 DATA_ROOT = cfg.data_root
