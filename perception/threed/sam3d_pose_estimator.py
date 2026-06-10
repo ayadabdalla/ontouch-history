@@ -150,6 +150,10 @@ class SAM3DPoseEstimator(ObjectPoseInterface):
         pointmap[~mask_bin] = np.nan
         pointmap[z == 0] = np.nan
 
+        if not np.isfinite(pointmap[mask_bin]).any():
+            print("[warn] SAM3DPoseEstimator.update: no valid depth within mask — skipping frame")
+            return ObjectPoseResult(pose_matrix=np.eye(4, dtype=np.float32), mesh=None, extras={})
+
         sam_out = self._model(
             image=color,
             mask=mask_bin,

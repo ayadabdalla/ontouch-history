@@ -42,6 +42,17 @@ def load_image_folder(directory, extensions=(".png", ".jpg", ".tiff", ".tif")):
     return sorted(files, key=_natural_sort_key)
 
 
+def load_masks_npy(npy_path: Path, cam_name: str) -> "dict[int, np.ndarray]":
+    """Load per-frame masks for one camera from a multi-camera segmentation_masks.npy.
+
+    The file is List[Dict[cam_name, np.ndarray]] (one dict per recording frame).
+    Returns {frame_idx: mask_array} for frames where cam_name is present.
+    """
+    data = np.load(str(npy_path), allow_pickle=True)
+    return {i: d[cam_name] for i, d in enumerate(data)
+            if isinstance(d, dict) and cam_name in d}
+
+
 def depth_to_pcd(depth: np.ndarray, mask: np.ndarray,
                  intrinsics: dict, depth_scale: float, min_points: int,
                  rgb: np.ndarray | None = None):
@@ -485,6 +496,20 @@ def get_mesh_path(recording_dir: Path, cfg, obj_cfg) -> Path:
     return recording_dir / subdir / cfg.mesh.filename
 
 
+def find_mesh_path(recording_dir: Path, cameras: list, cfg, obj_cfg) -> "Path | None":
+    """Return mesh path, trying the configured subdir first then each camera in order."""
+    p = get_mesh_path(recording_dir, cfg, obj_cfg)
+    if p.exists():
+        return p
+    base = recording_dir / Path(cfg.mesh.subdir).parent
+    for cam in cameras:
+        candidate = base / cam / cfg.mesh.filename
+        if candidate.exists():
+            print(f"  [mesh] primary mesh not found; using {cam}: {candidate}")
+            return candidate
+    return None
+
+
 def resolve_mesh_scale(recording_dir: Path, cfg) -> float:
     """Return mesh scale (metres/unit), loading from file if configured."""
     scale = float(cfg.mesh.scale)
@@ -517,6 +542,7 @@ def run_camera_pipeline(
     obj_cfg,
     shared_scale_matrix: np.ndarray | None = None,
     mesh_scale: float = 1.0,
+    mesh_path: "Path | None" = None,
 ) -> np.ndarray | None:
     """Run the full ICP pipeline for one camera in one recording.
 
@@ -542,12 +568,31 @@ def run_camera_pipeline(
     depth_scale = get_depth_scale(meta, cam_name, cfg)
     cam2robot   = get_cam2robot(meta, cam_name, cfg)
     depth_dir   = get_depth_dir(recording_dir, cam_name, cfg)
-    mask_dir    = get_mask_dir(recording_dir, cam_name, cfg, obj_cfg)
     use_color   = cfg.icp.get("method", "point_to_plane") == "colored_icp"
     color_dir   = get_color_dir(recording_dir, cam_name, cfg) if use_color else None
 
+    # --- mask source: multi-camera NPY dict or per-camera image directory ---
+    masks_root = recording_dir / obj_cfg.get("masks_subdir", cfg.masks_subdir)
+    npy_path   = masks_root / "segmentation_masks.npy"
+    mask_npy: "dict[int, np.ndarray] | None" = None
+    mask_idx_map: "dict[int, Path]" = {}
+
+    if npy_path.exists():
+        mask_npy = load_masks_npy(npy_path, cam_name)
+        print(f"    mask_source : {npy_path} ({len(mask_npy)} frames for '{cam_name}')")
+        if not mask_npy:
+            print(f"    [SKIP] no masks for camera '{cam_name}' in {npy_path}")
+            return None
+    else:
+        mask_dir = get_mask_dir(recording_dir, cam_name, cfg, obj_cfg)
+        if not mask_dir.is_dir():
+            print(f"    [SKIP] mask_dir not found: {mask_dir}")
+            return None
+        mask_files   = load_image_folder(mask_dir)
+        mask_idx_map = {_get_file_index(f): f for f in mask_files}
+        print(f"    mask_dir    : {mask_dir}")
+
     print(f"    depth_dir   : {depth_dir}")
-    print(f"    mask_dir    : {mask_dir}")
     print(f"    color_dir   : {color_dir if color_dir else 'N/A'}")
     print(f"    depth_scale : {depth_scale}")
     print(f"    cam2robot   : {'from metadata' if cam2robot is not None else 'None (camera frame only)'}")
@@ -556,16 +601,11 @@ def run_camera_pipeline(
     if not depth_dir.is_dir():
         print(f"    [SKIP] depth_dir not found: {depth_dir}")
         return None
-    if not mask_dir.is_dir():
-        print(f"    [SKIP] mask_dir not found: {mask_dir}")
-        return None
 
     # --- file lists ---
-    depth_source = load_image_folder(depth_dir)
-    mask_files   = load_image_folder(mask_dir)
-
+    depth_source   = load_image_folder(depth_dir)
     depth_is_array = isinstance(depth_source, np.ndarray)
-    mask_idx_map   = {_get_file_index(f): f for f in mask_files}
+    available_masks = set(mask_npy.keys()) if mask_npy is not None else set(mask_idx_map.keys())
 
     # Color index map — only populated when colored_icp is requested and dir exists.
     color_idx_map: dict[int, Path] = {}
@@ -578,18 +618,18 @@ def run_camera_pipeline(
               f"colors will be absent (ICP will fall back to point_to_plane).")
 
     if depth_is_array:
-        common_indices = sorted(i for i in range(len(depth_source)) if i in mask_idx_map)
-        paired = [(i, mask_idx_map[i], i) for i in common_indices]
+        common_indices = sorted(i for i in range(len(depth_source)) if i in available_masks)
+        paired = [(i, i) for i in common_indices]
     else:
-        depth_idx_map  = {_get_file_index(f): f for f in depth_source}
-        common_indices = sorted(set(depth_idx_map) & set(mask_idx_map))
-        paired = [(depth_idx_map[i], mask_idx_map[i], i) for i in common_indices]
+        depth_idx_map_files = {_get_file_index(f): f for f in depth_source}
+        common_indices = sorted(set(depth_idx_map_files) & available_masks)
+        paired = [(depth_idx_map_files[i], i) for i in common_indices]
         n_d = len(depth_source) - len(paired)
-        n_m = len(mask_files)   - len(paired)
+        n_m = len(available_masks) - len(paired)
         if n_d:
             print(f"    Dropped {n_d} depth file(s) with no matching mask.")
         if n_m:
-            print(f"    Dropped {n_m} mask file(s) with no matching depth.")
+            print(f"    Dropped {n_m} mask frame(s) with no matching depth.")
 
     print(f"    Matched {len(paired)} depth/mask pairs.")
     if not paired:
@@ -608,8 +648,8 @@ def run_camera_pipeline(
     prev_R_icp: np.ndarray | None = None   # rotation from previous frame for warm-start
     warm_start_min_fitness = float(cfg.get("warm_start_min_fitness", 0.3))
 
-    for depth_ref, mf, file_idx in tqdm(paired, total=len(paired),
-                                        desc=f"ICP {cam_name}"):
+    for depth_ref, file_idx in tqdm(paired, total=len(paired),
+                                    desc=f"ICP {cam_name}"):
         if depth_is_array:
             depth = depth_source[depth_ref]
         else:
@@ -618,9 +658,13 @@ def run_camera_pipeline(
                 print(f"    [WARN] Cannot read depth: {depth_ref}")
                 continue
 
-        mask = cv2.imread(str(mf), cv2.IMREAD_UNCHANGED)
+        if mask_npy is not None:
+            mask = mask_npy.get(file_idx)
+        else:
+            mf = mask_idx_map[file_idx]
+            mask = cv2.imread(str(mf), cv2.IMREAD_UNCHANGED)
         if mask is None:
-            print(f"    [WARN] Cannot read mask: {mf}")
+            print(f"    [WARN] Cannot read mask for frame {file_idx}")
             continue
 
         # Mask erosion: shrink the segmentation mask before unprojection to
@@ -748,7 +792,7 @@ def run_camera_pipeline(
         "icp_fitness":                np.array(fitness_list),
         "icp_rmse":                   np.array(rmse_list),
         "frame_idx":                  np.array(frame_idx_list),
-        "mesh_path":                  str(get_mesh_path(recording_dir, cfg, obj_cfg)),
+        "mesh_path":                  str(mesh_path or get_mesh_path(recording_dir, cfg, obj_cfg)),
         "cad_centroid_in_mesh_frame": cad_centroid,
         "pca_scale_matrix":           scale_matrix if scale_matrix is not None else np.eye(3),
         "mesh_scale_scalar":          float(mesh_scale),
@@ -763,7 +807,9 @@ def run_camera_pipeline(
     print(f"    Saved {len(T_camera_list)} poses → {out}")
     print(f"    Avg ICP fitness: {fitness_arr.mean():.4f}  "
           f"(min {fitness_arr.min():.4f}, max {fitness_arr.max():.4f})")
-    print(f"    ICP method breakdown: {n_colored} colored_icp, {n_fallback} fallback (point_to_plane)")
+    if use_color:
+        print(f"    ICP method breakdown: {n_colored} colored_icp, "
+              f"{n_fallback} fell back to point_to_point (missing colors)")
 
     return scale_matrix
 
@@ -909,12 +955,21 @@ def run_pipeline(cfg):
         cameras = get_cameras(meta, cfg)
         print(f"Cameras  : {cameras}")
 
+        # Determine processing order so the reference camera runs first.
+        ref_cam = cfg.get("pca_scale_ref_camera", "orbbec")
+        ordered_cameras = (
+            [ref_cam] + [c for c in cameras if c != ref_cam]
+            if ref_cam in cameras else cameras
+        )
+
         # --- mesh (loaded once per recording, shared across cameras) ---
-        mesh_path  = get_mesh_path(rec_dir, cfg, obj_cfg)
+        # Try the configured subdir (orbbec by default) then fall back to
+        # each camera in priority order.
+        mesh_path  = find_mesh_path(rec_dir, ordered_cameras, cfg, obj_cfg)
         mesh_scale = resolve_mesh_scale(rec_dir, cfg)
 
-        if not mesh_path.exists():
-            print(f"  [SKIP] mesh not found: {mesh_path}")
+        if mesh_path is None:
+            print(f"  [SKIP] no mesh found for any camera under {rec_dir / Path(cfg.mesh.subdir).parent}")
             continue
 
         print(f"  Loading mesh: {mesh_path}")
@@ -923,21 +978,13 @@ def run_pipeline(cfg):
         )
         print(f"  {len(cad_pcd.points)} sample points, "
               f"centroid (before centering): {np.round(cad_centroid, 4)}")
-
-        # --- per-camera ICP ---
-        # Run the reference camera first so its PCA scale can be shared
-        # with the remaining cameras.
-        ref_cam = cfg.get("pca_scale_ref_camera", "orbbec")
-        ordered_cameras = (
-            [ref_cam] + [c for c in cameras if c != ref_cam]
-            if ref_cam in cameras else cameras
-        )
         shared_scale_matrix: np.ndarray | None = None
         for cam_name in ordered_cameras:
             scale = run_camera_pipeline(
                 rec_dir, cam_name, cad_pcd, cad_centroid, meta, cfg, obj_cfg,
                 shared_scale_matrix=None if cam_name == ref_cam else shared_scale_matrix,
                 mesh_scale=mesh_scale,
+                mesh_path=mesh_path,
             )
             if cam_name == ref_cam and scale is not None:
                 shared_scale_matrix = scale

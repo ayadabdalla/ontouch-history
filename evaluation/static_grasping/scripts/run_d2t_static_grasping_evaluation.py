@@ -30,7 +30,6 @@ from scipy.spatial.transform import Rotation as R
 # Camera imports
 from hardware.cameras.orbbec import OrbbecCamera
 
-# SAM3 segmentation
 # from perception.threed.sam3d_pose_estimator import SAM3DPoseEstimator
 
 
@@ -79,6 +78,7 @@ class staticGraspingEvaluationPipeline:
         # Pipeline state
         self.running = False
         self.current_frame_idx = 0
+        self._sam3_initialized = False
 
         # Devices
         self.orbbec_camera: Optional[OrbbecCamera] = None
@@ -88,7 +88,7 @@ class staticGraspingEvaluationPipeline:
 
         # Vision components
         self.sam3_segmentator: Optional[SAM3Segmentator] = None
-        self.sam3d_reconstructor: Optional[SAM3DPoseEstimator] = None
+        self.sam3d_reconstructor = None
         self.pose_reconstructor: Optional[RGBDObjectPoseEstimator] = None
         self._icp_intrinsics: Optional[o3d.camera.PinholeCameraIntrinsic] = None
 
@@ -416,10 +416,9 @@ class staticGraspingEvaluationPipeline:
                 return False
 
             # === STAGE 5: D2T Conversion (Depth to DIGIT signals) ===
-            # loop on contact_depth_patches attributes and create a dict
-            contact_depth_patches_dict = {  
-                'left': contact_depth_patches.depth_mm['cam_left_digit'],
-                'right': contact_depth_patches.depth_mm['cam_right_digit']
+            contact_depth_patches_dict = {
+                'left': contact_depth_patches.depth['cam_left_digit'],
+                'right': contact_depth_patches.depth['cam_right_digit'],
             }
             predicted_digit_signals = self._stage5_d2t_conversion(contact_depth_patches_dict)
             if predicted_digit_signals is None:
@@ -459,18 +458,12 @@ class staticGraspingEvaluationPipeline:
         self.current_depth = depth
 
         # Generate segmentation mask with SAM3
-        if not hasattr(self, '_sam3_initialized'):
-            # First frame: initialize with text prompt
-            self.sam3_segmentator.start_streaming_prompt(
-                frame=rgb,
-                text_prompt=self.cfg.sam3.text_prompt,
-                obj_id=1
-            )
+        if not self._sam3_initialized:
+            self.sam3_segmentator.initialize(rgb, text_prompt=self.cfg.sam3.text_prompt)
             self._sam3_initialized = True
-
-        # Update streaming segmentation
-        _, _ = self.sam3_segmentator.update_stream_frame(rgb, obj_id=1)
-        mask = self.sam3_segmentator.get_best_mask()
+            mask = self.sam3_segmentator.last_mask
+        else:
+            mask = self.sam3_segmentator.update(rgb)
 
         self.current_mask = mask
 
@@ -510,21 +503,17 @@ class staticGraspingEvaluationPipeline:
             #     self.current_sam3d_output = sam3d_output
             #     return pose_matrix, sam3d_output
 
-            # Fallback: use pose reconstructor
-            observation_keypoints = None  # No keypoints for static grasping
-
-            pose_data = self.pose_reconstructor.update(
-                rgb,
-                depth,
-                mask,
-                observation_keypoints,
+            result = self.pose_reconstructor.update(
+                color=rgb,
+                depth=depth,
+                mask=mask,
                 depth_scale=depth_scale,
                 force_update=True,
-                camera_name="orbbec"
+                object_observation_keypoints=None,
             )
 
-            if pose_data is not None and pose_data[0] is not None:
-                return pose_data[0], None
+            if result is not None and result.pose_matrix is not None:
+                return result.pose_matrix, None
 
             return None, None
 
@@ -555,7 +544,7 @@ class staticGraspingEvaluationPipeline:
             depth_masked = np.where(mask.astype(bool), depth, 0).astype(np.float32)
             depth_o3d = o3d.geometry.Image(depth_masked)
             pcd = o3d.geometry.PointCloud.create_from_depth_image(
-                depth_o3d, self._icp_intrinsics, depth_scale=1.0
+                depth_o3d, self._icp_intrinsics, depth_scale=1000.0  # Orbbec depth is in mm
             )
 
             if pcd is None or len(pcd.points) < 100:
@@ -668,25 +657,15 @@ class staticGraspingEvaluationPipeline:
                 return None
 
             predicted_signals = {}
-            # TODO:: contact_depth_patches is a renderer object not a dict
             for side, depth_patch in contact_depth_patches.items():
                 if depth_patch is None:
                     predicted_signals[side] = None
                     continue
 
-                # Preprocess depth patch for D2T model
-                depth_input = self._preprocess_depth_for_d2t(depth_patch)
+                # predict_numpy handles resize (to checkpoint img_size), normalization,
+                # and returns uint8 RGB [H, W, 3]
+                predicted_signals[side] = self.d2t_model.predict_numpy(depth_patch)
 
-                # Convert to tensor and move to device
-                depth_tensor = torch.from_numpy(depth_input).unsqueeze(0).to(self.d2t_device)
-
-                # Run D2T model inference
-                predicted_rgb = self.d2t_model.predict(depth_tensor)
-
-                # Convert back to numpy (H, W, 3) in range [0, 255]
-                predicted_rgb_np = (predicted_rgb.squeeze(0).permute(1, 2, 0).cpu().float().numpy() * 255).astype(np.uint8)
-
-                predicted_signals[side] = predicted_rgb_np
             return predicted_signals
 
         except Exception as e:
@@ -825,12 +804,15 @@ class staticGraspingEvaluationPipeline:
     ):
         """Record data from current iteration."""
         try:
-            # Get robot state
-            robot_state = {
-                'joint_positions': self.robot.call("get_joint_position")["joint_positions"],
-                'pose_matrix': self.robot.call("get_pose_matrix")["pose_matrix"],
-                'gripper_width': self.robot.call("get_gripper_width")["gripper_width"]
-            }
+            # Get robot state (robot may not be connected during offline evaluation)
+            if self.robot is not None:
+                robot_state = {
+                    'joint_positions': self.robot.call("get_joint_position")["joint_positions"],
+                    'pose_matrix': self.robot.call("get_pose_matrix")["pose_matrix"],
+                    'gripper_width': self.robot.call("get_gripper_width")["gripper_width"]
+                }
+            else:
+                robot_state = None
 
             # Get real DIGIT frames
             real_digit_frames = {}
