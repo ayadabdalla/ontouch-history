@@ -81,6 +81,13 @@ RUN --mount=type=ssh,uid=$USER_UID bash -c \
 # RUN pip install \
 #     "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.7cxx11abiFALSE-cp312-cp312-linux_x86_64.whl"
 
+# flash_attn version conflict: sam3d_objects hard-pins flash-attn==2.8.3, but xformers
+# (pulled in by Sparsh) only certifies 2.7.1–2.7.4 and raises an ImportError at import
+# time outside that range. We keep 2.8.3 (for SAM3D) and bypass the xformers guard with
+# its built-in escape hatch. Verified safe for our Sparsh force path (does not dispatch
+# to the xformers flash backend). If you downgrade flash_attn to 2.7.4, this is a no-op.
+ENV XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
+
 # sam3d_objects: editable install with --no-deps (deps managed above).
 # Requires /sam-3d-objects to be bind-mounted or COPYed into the image.
 # Set LIDRA_SKIP_INIT=1 at runtime — sam3d_objects/init.py is missing from source.

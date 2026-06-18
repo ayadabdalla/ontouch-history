@@ -1,9 +1,15 @@
 # RPC CLIENT
+import os
 import xmlrpc.client
 
+# Default robot RPC endpoint. Override with ONTOUCH_ROBOT_URL so the same code runs
+# in-container / across machines without editing hardcoded IPs (e.g. in the dev
+# container set ONTOUCH_ROBOT_URL=http://10.42.0.175:9000/RPC2).
+DEFAULT_ROBOT_URL = os.environ.get("ONTOUCH_ROBOT_URL", "http://10.42.0.175:9000/RPC2")
+
 class RPCClient:
-    def __init__(self, server_url="http://10.42.0.175:9000/RPC2"):
-        self.server_url = server_url
+    def __init__(self, server_url=None):
+        self.server_url = server_url or DEFAULT_ROBOT_URL
         self.proxy = xmlrpc.client.ServerProxy(self.server_url, allow_none=True)
         
     def call(self, method_name, *args):
