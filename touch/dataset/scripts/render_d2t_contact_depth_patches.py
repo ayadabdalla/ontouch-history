@@ -17,7 +17,7 @@ import imageio.v2 as iio
 from touch.virtual.model_based.vision2touch.depth_patch.math_renderer_utils import maybe_deg2rad
 from touch.virtual.model_based.vision2touch.depth_patch.robot_renderer_utils import ensure_Tx7
 from touch.virtual.model_based.vision2touch.depth_patch.gripper_renderer_utils import load_gripper_width_series
-from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import best_pose_by_rmse, load_threed_object_poses
+from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import best_pose_by_rmse, load_threed_object_poses, reject_high_rmse_poses
 from touch.virtual.model_based.vision2touch.depth_patch.file_readers_utils import recording_root_from_traj
 from touch.virtual.model_based.vision2touch.depth_patch import DepthPatchRenderer
 from omegaconf import OmegaConf
@@ -150,6 +150,7 @@ def main():
         poses_by_key, n_tracker_frames = load_threed_object_poses(
             npy_path, pose_keys, camera_to_world=cam_to_robot,
         )
+        reject_high_rmse_poses(poses_by_key, cfg.pose.rmse_reject_percentile)
 
         # Extract pca_scale_matrix / mesh_scale_scalar from the first valid pose.
         pca_scale_matrix = np.eye(3)

@@ -321,11 +321,11 @@ class DepthPatchRenderer:
                 position = pose_matrix[:3, 3]
                 # Convert rotation matrix to quaternion (w, x, y, z)
                 rot_matrix = pose_matrix[:3, :3]
-                # convert the rot matrix to a 9-element numpy nd array of type np.float64 for mju_mat2Quat
-                rot_matrix_flat = np.asarray(rot_matrix, dtype=np.float64).flatten().reshape(9,1)
+                rot_matrix_flat = np.asarray(rot_matrix, dtype=np.float64).reshape(9)
                 quaternion = np.zeros(4, dtype=np.float64)
-                quaternion = mj.mju_mat2Quat(quaternion,rot_matrix_flat)
-            self.set_object_pose(position, quaternion)
+                mj.mju_mat2Quat(quaternion, rot_matrix_flat)
+            if not self.set_object_pose(position, quaternion):
+                logging.warning("render_frame: failed to set object pose")
 
         # Forward dynamics and step
         self.step_simulation(n_sim_steps)

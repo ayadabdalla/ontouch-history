@@ -212,8 +212,10 @@ touch/force/sparsh/
 touch/dataset/
   discovery.py                          RecordingPaths dataclass + DiscoveryProtocol (Protocol) + discover_interactive_controller()
   d2t_dataset.py                        D2TDataset (PyTorch Dataset — discovery-backed, contact-filtered depth-to-touch pairs)
-  __init__.py                           exports: DiscoveryProtocol, RecordingPaths, discover_interactive_controller, D2TDataset
-  scripts/                              extract_dataset.py, extract_segmentation_mask_images.py, etc.
+  splits.py                             frozen instance-level train/val/test splits: load_split, split_instances, make_instance_discovery
+  cfg/d2t_split_fruits.yaml             FROZEN split file (seed-0 draw, checked in) — the artifact of record; never re-draw
+  __init__.py                           exports: DiscoveryProtocol, RecordingPaths, discover_interactive_controller, D2TDataset, split helpers
+  scripts/                              extract_dataset.py, draw_d2t_split.py (one-time split draw), render_d2t_contact_depth_patches.py, etc.
 ```
 
 ---
@@ -255,14 +257,11 @@ pipeline/base.py                       Stage ABC, Pipeline, PipelineContext, Sta
 pipeline/stages.py                     Concrete stages: Capture→Segment→Pose→Render→Predict→Control→Log→Record
 ```
 
-`evaluation/pipeline/` re-exports from `pipeline/` for backwards compatibility — do not add logic there.
-
 ---
 
 ## evaluation/ layout
 
 ```
-evaluation/pipeline/                   Thin re-export shim → delegates to pipeline/
 evaluation/static_grasping/            Static grasping evaluation scripts (D2T, TACTO-MuJoCo)
 ```
 
@@ -270,32 +269,30 @@ evaluation/static_grasping/            Static grasping evaluation scripts (D2T, 
 
 ## Docker
 
-There are two images. The primary development workflow uses VS Code Dev Containers (`.devcontainer/devcontainer.json`).
-
-**CPU image** (`ontouch-cpu`, used by devcontainer):
+The primary development workflow uses VS Code Dev Containers (`.devcontainer/devcontainer.json`) running the **GPU image** (`ontouch:latest`, CUDA 12.6, Ubuntu 24.04, Python 3.12):
 
 ```bash
-DOCKER_BUILDKIT=1 docker build --ssh default -t ontouch-cpu -f Dockerfile.ontouch.cpu .
+DOCKER_BUILDKIT=1 docker build --ssh default -t ontouch:latest -f Dockerfile.ontouch.gpu .
 ```
 
-Open in VS Code → "Reopen in Container". The devcontainer:
-- Bind-mounts the workspace at `/ontouch` (edits are live immediately)
-- Forwards X11 for GUI tools (`cv2.imshow`, Open3D) — run `xhost +local:docker` on the host first
-- Bind-mounts `/dev/bus/usb` for DIGIT and Orbbec USB access
-- Stores the venv in named volume `ontouch-venv` (seeded from the image, persists across rebuilds — delete it with `docker volume rm ontouch-venv` before rebuilding when dependencies change)
-- Stores VS Code server state in named volume `ontouch-vscode-server` (extensions persist across rebuilds)
+Build the image first, then open in VS Code → "Reopen in Container". The devcontainer:
+- Runs with `--gpus all` and `--group-add 992` (host render group on Ubuntu — adjust `runArgs` if yours differs)
+- Bind-mounts the workspace at `/ontouch` (edits are live immediately); the venv at `/opt/ontouch` is never shadowed
+- Bind-mounts machine-specific dataset drives (`/d2t_data`, `/mnt/dataset_drive/ayad`) — edit the `mounts` array for your machine
+- Stores the venv in named volume `ontouch-gpu-venv` (seeded from the image, persists across rebuilds — delete it with `docker volume rm ontouch-gpu-venv` before rebuilding when `requirements_gpu.txt` changes)
+- Stores VS Code server state in named volume `ontouch-gpu-vscode-server` (extensions persist across rebuilds)
 - Re-runs `pip install -e /ontouch` once on first container creation (`postCreateCommand`)
 
-**GPU image** (`ontouch`, for GPU workloads run outside the devcontainer):
+To run the same image outside the devcontainer:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build --ssh default -t ontouch -f Dockerfile.ontouch .
-
 docker run --rm -it --gpus all --privileged --group-add render \
-  -v $(pwd):/ontouch -v /dev:/dev ontouch bash
+  -v $(pwd):/ontouch -v /dev:/dev ontouch:latest bash
 ```
 
-**Orbbec depth engine requires GPU render access** — the depth engine uses EGL/OpenGL and needs `/dev/dri/renderD128` (group `render`, mode `0660`). Always pass `--group-add render` on `docker run`. For the devcontainer, add `"--group-add", "render"` to `runArgs` in `.devcontainer/devcontainer.json` if you need Orbbec depth. Without it you get `retCode204 / Depth engine create and initialize failed`.
+A CPU-only `Dockerfile.ontouch.cpu` exists but is not wired to the devcontainer, and its `requirements-cpu.txt` is not checked in — the GPU image is the supported path.
+
+**Orbbec depth engine requires GPU render access** — the depth engine uses EGL/OpenGL and needs `/dev/dri/renderD128` (group `render`, mode `0660`). Always pass `--group-add render` on `docker run` (the devcontainer already adds the render group via `runArgs`). Without it you get `retCode204 / Depth engine create and initialize failed`.
 
 `.dockerignore` excludes caches, virtual envs, data directories, model weights, and recordings — mounted at runtime or fetched separately, not baked into the image.
 
@@ -328,6 +325,7 @@ tests/test_perception/                  Perception ABC implementation tests
 - **`unet_inference.py` / `unet_utils.py` renamed to `d2t_inference.py` / `d2t_utils.py`** — `UNetInference` → `D2TInference`. Import paths changed; update any script that imported from the old names.
 - **`ontouch_dataset.py` deleted** — replaced by `discovery.py` + `d2t_dataset.py`. Dataset loading is now split: `DiscoveryProtocol` / `RecordingPaths` decouple filesystem layout from the dataset class; swap in a custom discovery function to support a different collection format.
 - **`D2TDataset` is discovery-backed** — pass a `source` path (or list) and a `DiscoveryProtocol`; defaults to `discover_interactive_controller`. Supports per-side sampling, contact filtering, background subtraction, and optional Turbo colormap encoding.
+- **D2T evaluation uses frozen instance-level splits, never random sample splits** — consecutive frames are near-duplicates, so sample-level splits leak. The split file (`touch/dataset/cfg/d2t_split_fruits.yaml`, drawn once by `draw_d2t_split.py` with seed 0) pins val/test instance names; `train_d2t.py` consumes it via `split.file`, supports leave-one-type-out folds (`split.holdout_type`, driven by `run_d2t_loto_cv.py`) and the one-shot final evaluation (`split.eval_test`). The frozen `test` role instances appear in no training run, no CV fold — touched exactly once at the end.
 - **Remote DIGIT via XML-RPC** — `RemoteDigitSensor` is a drop-in replacement for `DigitSensor` for deployments where the sensor is on a different machine. The server (`digit_rpc_server.py`) runs on the USB-connected host; the client connects over HTTP. Both satisfy `TactileSensorInterface` — callers never branch on local vs. remote. Registry key: `sensor.digit.remote`.
 - **Sparsh force estimation** — `SparshForceEstimator` (`force_estimator.py`) wraps the Sparsh ForceFieldModule; `SparshForceController` (`digit_force_estimation.py`) runs multi-sensor PD control on top of it. These are separate classes — load the estimator once, pass it to the controller.
 

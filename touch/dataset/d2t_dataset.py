@@ -127,6 +127,10 @@ class D2TDataset(Dataset):
         for rec in recordings:
             print(f"[dataset] found recording: {rec.root}")
 
+            if rec.contact_depth_patches_dir is None:
+                print(f"[dataset] no contact_depth_patches dir; skipping {rec.root}")
+                continue
+
             manifest_path = Path(rec.contact_depth_patches_dir) / "contact_depth_patches_index.npz"
             manifest = None
             if manifest_path.exists():

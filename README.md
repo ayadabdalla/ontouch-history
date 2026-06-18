@@ -34,7 +34,7 @@ perception/     hardware/
 
 ## Installation
 
-Docker is the supported installation path. A GPU-enabled image is provided via `Dockerfile.ontouch` (CUDA 12.6, Ubuntu 24.04, Python 3.12). All dependencies — including private SSH repos — are installed into an isolated venv at `/opt/ontouch` at build time.
+Docker is the supported installation path. The primary image is GPU-enabled, built from `Dockerfile.ontouch.gpu` (CUDA 12.6, Ubuntu 24.04, Python 3.12). All dependencies — including private SSH repos — are installed into an isolated venv at `/opt/ontouch` at build time.
 
 **Prerequisites:** Docker with BuildKit, NVIDIA container toolkit, and an SSH key with access to the private dependency repos (co-tracker, digit-interface, sparsh).
 
@@ -48,8 +48,8 @@ cd ontouch
 ```bash
 DOCKER_BUILDKIT=1 docker build \
   --ssh default \
-  -t ontouch \
-  -f Dockerfile.ontouch .
+  -t ontouch:latest \
+  -f Dockerfile.ontouch.gpu .
 ```
 
 **Run (with GPU and camera/sensor access):**
@@ -61,7 +61,7 @@ docker run --rm -it \
   --group-add render \
   -v $(pwd):/ontouch \
   -v /dev:/dev \
-  ontouch bash
+  ontouch:latest bash
 ```
 
 The source tree is bind-mounted at `/ontouch` so edits on the host are reflected immediately inside the container. The venv at `/opt/ontouch` is separate from the bind-mount and is never shadowed.
@@ -70,24 +70,28 @@ The source tree is bind-mounted at `/ontouch` so edits on the host are reflected
 
 `.dockerignore` excludes Python caches, virtual envs, data directories (`data/`, `runs/`), model weights, and recordings — mount large assets at runtime rather than baking them into the image.
 
-### CPU devcontainer (VS Code)
+### Devcontainer (VS Code)
 
-A CPU-only image (`Dockerfile.ontouch.cpu`) is provided for development without a GPU. Open the repo in VS Code and choose **Reopen in Container** — the devcontainer config in `.devcontainer/devcontainer.json` handles everything.
+The devcontainer (`.devcontainer/devcontainer.json`) is the primary development workflow. It runs the GPU image (`ontouch:latest`) — build it first as shown above, then open the repo in VS Code and choose **Reopen in Container**. The container starts with `--gpus all` and the host render group added (group id `992` on Ubuntu — adjust `runArgs` if yours differs).
 
 The devcontainer uses named Docker volumes so that `pip install` and VS Code extensions persist across container rebuilds:
 
-- `ontouch-venv` → `/opt/ontouch` (the Python venv)
-- `ontouch-vscode-server` → `~/.vscode-server` (VS Code extensions)
+- `ontouch-gpu-venv` → `/opt/ontouch` (the Python venv)
+- `ontouch-gpu-vscode-server` → `~/.vscode-server` (VS Code extensions)
 
-**When you change `requirements-cpu.txt` and rebuild the image**, the named volume still holds the old venv. Reset it before rebuilding so Docker re-seeds it from the new image:
+**When you change `requirements_gpu.txt` and rebuild the image**, the named volume still holds the old venv. Reset it before rebuilding so Docker re-seeds it from the new image:
 
 ```bash
 # Run on the host, not inside the container
-DOCKER_BUILDKIT=1 docker build --ssh default -t ontouch-cpu -f Dockerfile.ontouch.cpu . \
-  && docker volume rm ontouch-venv
+DOCKER_BUILDKIT=1 docker build --ssh default -t ontouch:latest -f Dockerfile.ontouch.gpu . \
+  && docker volume rm ontouch-gpu-venv
 ```
 
 Then rebuild the container in VS Code (**Dev Containers: Rebuild Container**).
+
+The `mounts` array also bind-mounts machine-specific dataset drives (e.g. `/d2t_data`) — edit those paths for your machine.
+
+A CPU-only `Dockerfile.ontouch.cpu` exists but is not wired to the devcontainer, and its `requirements-cpu.txt` is not checked in — the GPU image is the supported path.
 
 ---
 
@@ -213,7 +217,7 @@ Pre-registered keys: `camera.orbbec`, `camera.realsense`, `sensor.digit`, `senso
 
 ### Robot server
 
-Configure `hardware/robot/config/robot_config.yaml`:
+Configure `hardware/robot/cfg/robot_config.yaml`:
 
 ```yaml
 robot_ip: "ROBOT_IP"
@@ -243,6 +247,7 @@ robot.home_robot()
 | Submodule | Purpose |
 |-----------|---------|
 | `digit-interface` | USB driver for DIGIT tactile sensor |
+| `pyorbbecsdk` | Python bindings for Orbbec SDK v2 (RGB-D cameras) |
 
 ---
 

@@ -2,13 +2,12 @@
 """
 Complete staticGraspingEvaluation Pipeline for Static Grasping Evaluation
 
-This script implements a 6-stage pipeline:
+This script implements a 5-stage pipeline:
 1. RGB+Depth capture from Orbbec camera with SAM3 segmentation
-2. CAD model reconstruction and pose estimation
-3. ICP-based pose tracking
-4. Contact depth patch rendering from CAD and tracked pose
-5. D2T model: Convert depth patches to DIGIT tactile signals
-6. Force control loop using predicted DIGIT signals
+2. ICP-based pose tracking against the CAD model (outputs robot-frame pose)
+3. Contact depth patch rendering from CAD and tracked pose
+4. D2T model: Convert depth patches to DIGIT tactile signals
+5. Force control loop using predicted DIGIT signals
 
 All components are integrated from the ontouch package.
 """
@@ -59,11 +58,10 @@ class staticGraspingEvaluationPipeline:
 
     Pipeline stages:
     1. Orbbec RGB-D capture + SAM3 segmentation
-    2. Depth to CAD conversion + pose estimation
-    3. ICP tracking for pose refinement
-    4. Contact depth patch rendering
-    5. D2T model: Convert depth patches to DIGIT signals
-    6. Force control using predicted DIGIT signals
+    2. ICP pose tracking against CAD (camera frame -> robot frame)
+    3. Contact depth patch rendering
+    4. D2T model: Convert depth patches to DIGIT signals
+    5. Force control using predicted DIGIT signals
     """
 
     def __init__(self, cfg: OmegaConf):
@@ -90,7 +88,6 @@ class staticGraspingEvaluationPipeline:
         self.sam3_segmentator: Optional[SAM3Segmentator] = None
         self.sam3d_reconstructor = None
         self.pose_reconstructor: Optional[RGBDObjectPoseEstimator] = None
-        self._icp_intrinsics: Optional[o3d.camera.PinholeCameraIntrinsic] = None
 
         # Rendering and control
         self.depth_patch_renderer: Optional[DepthPatchRenderer] = None
@@ -111,7 +108,6 @@ class staticGraspingEvaluationPipeline:
 
         # CAD model
         self.cad_mesh: Optional[o3d.geometry.TriangleMesh] = None
-        self.cad_pcd: Optional[o3d.geometry.PointCloud] = None
 
         # Recording
         self.trajectory_data = {
@@ -200,12 +196,19 @@ class staticGraspingEvaluationPipeline:
             'cy': self.cfg.camera.intrinsics.cy,
         }
 
-        # Load camera extrinsics (camera-to-robot transform)
-        if os.path.exists(self.cfg.camera.extrinsics_path):
-            self.camera_extrinsics = np.load(self.cfg.camera.extrinsics_path)
-            print(f"   Loaded camera extrinsics from {self.cfg.camera.extrinsics_path}")
-        else:
-            print(f"   Warning: Extrinsics not found, using identity")
+        # Load camera extrinsics (camera-to-robot transform). Identity is not an
+        # acceptable fallback: every downstream pose would silently stay in
+        # camera frame while the renderer interprets it as robot frame.
+        if not os.path.exists(self.cfg.camera.extrinsics_path):
+            raise FileNotFoundError(
+                f"Camera extrinsics not found: {self.cfg.camera.extrinsics_path}"
+            )
+        self.camera_extrinsics = np.load(self.cfg.camera.extrinsics_path)
+        if self.camera_extrinsics.shape != (4, 4):
+            raise ValueError(
+                f"Camera extrinsics must be 4x4, got {self.camera_extrinsics.shape}"
+            )
+        print(f"   Loaded camera extrinsics from {self.cfg.camera.extrinsics_path}")
 
     def _initialize_robot(self):
         """Initialize robot connection."""
@@ -258,24 +261,11 @@ class staticGraspingEvaluationPipeline:
             raise FileNotFoundError(f"CAD model not found: {self.cfg.cad.model_path}")
 
         self.cad_mesh = o3d.io.read_triangle_mesh(self.cfg.cad.model_path)
-
-        # Apply scaling if specified
-        vertices = np.asarray(self.cad_mesh.vertices)
-        # vertices *= self.cfg.cad.scale
-        self.cad_mesh.vertices = o3d.utility.Vector3dVector(vertices)
         self.cad_mesh.compute_vertex_normals()
-
         self.cad_mesh.scale(self.cfg.cad.scale, center=(0, 0, 0))
-
-        # Sample point cloud from mesh for ICP
-        self.cad_pcd = self.cad_mesh.sample_points_uniformly(
-            number_of_points=self.cfg.icp.cad_sample_points
-        )
-        self.cad_pcd.estimate_normals()
 
         print(f"   Loaded CAD model: {self.cfg.cad.model_path}")
         print(f"   CAD mesh: {len(self.cad_mesh.vertices)} vertices, {len(self.cad_mesh.triangles)} triangles")
-        print(f"   Sampled {len(self.cad_pcd.points)} points for ICP")
 
         # Initialize pose reconstructor for online tracking
         intrinsics_o3d = make_o3d_intrinsics(
@@ -291,15 +281,6 @@ class staticGraspingEvaluationPipeline:
             self.camera_extrinsics,
             gt_geom=self.cad_mesh,
             viewer=None  # No visualization during evaluation
-        )
-
-        self._icp_intrinsics = make_o3d_intrinsics(
-            self.camera_intrinsics['fx'],
-            self.camera_intrinsics['fy'],
-            self.camera_intrinsics['cx'],
-            self.camera_intrinsics['cy'],
-            self.cfg.camera.width,
-            self.cfg.camera.height,
         )
 
     def _initialize_d2t_model(self):
@@ -400,36 +381,31 @@ class staticGraspingEvaluationPipeline:
             if rgb is None or depth is None:
                 return False
 
-            # === STAGE 2: CAD Pose Estimation ===
-            pose_matrix, sam3d_output = self._stage2_pose_estimation(rgb, depth, mask)
-            if pose_matrix is None:
+            # === STAGE 2: Pose Tracking (ICP against CAD, robot frame) ===
+            pose_robot, sam3d_output = self._stage2_pose_estimation(rgb, depth, mask)
+            if pose_robot is None:
                 return False
 
-            # === STAGE 3: ICP Tracking ===
-            refined_pose = self._stage3_icp_tracking(depth, mask, pose_matrix)
-            if refined_pose is None:
-                refined_pose = pose_matrix  # Fallback to initial estimate
-
-            # === STAGE 4: Contact Depth Rendering ===
-            contact_depth_patches = self._stage4_contact_rendering(refined_pose)
+            # === STAGE 3: Contact Depth Rendering ===
+            contact_depth_patches = self._stage3_contact_rendering(pose_robot)
             if contact_depth_patches is None:
                 return False
 
-            # === STAGE 5: D2T Conversion (Depth to DIGIT signals) ===
+            # === STAGE 4: D2T Conversion (Depth to DIGIT signals) ===
             contact_depth_patches_dict = {
                 'left': contact_depth_patches.depth['cam_left_digit'],
                 'right': contact_depth_patches.depth['cam_right_digit'],
             }
-            predicted_digit_signals = self._stage5_d2t_conversion(contact_depth_patches_dict)
+            predicted_digit_signals = self._stage4_d2t_conversion(contact_depth_patches_dict)
             if predicted_digit_signals is None:
                 return False
 
-            # === STAGE 6: Force Control ===
-            force_output = self._stage6_force_control(predicted_digit_signals)
+            # === STAGE 5: Force Control ===
+            force_output = self._stage5_force_control(predicted_digit_signals)
 
             # Record data
             self._record_iteration(
-                timestamp, rgb, depth, mask, refined_pose,
+                timestamp, rgb, depth, mask, pose_robot,
                 sam3d_output, contact_depth_patches, predicted_digit_signals, force_output
             )
 
@@ -476,7 +452,12 @@ class staticGraspingEvaluationPipeline:
         mask: Optional[np.ndarray]
     ) -> Tuple[Optional[np.ndarray], Optional[Dict]]:
         """
-        Stage 2: Estimate object pose from RGB-D and mask.
+        Stage 2: Track object pose from RGB-D and mask.
+
+        The estimator's tracker returns the object pose in CAMERA frame; this is
+        the single place where it is promoted to robot frame via the camera
+        extrinsics. Everything downstream (MuJoCo rendering, recording) sees
+        robot-frame poses only.
 
         Args:
             rgb: RGB image
@@ -484,7 +465,7 @@ class staticGraspingEvaluationPipeline:
             mask: Segmentation mask
 
         Returns:
-            (pose_matrix_4x4, sam3d_output) or (None, None) on failure
+            (robot_frame_pose_4x4, sam3d_output) or (None, None) on failure
         """
         try:
             # Use SAM3D for 3D reconstruction and pose estimation
@@ -512,95 +493,28 @@ class staticGraspingEvaluationPipeline:
                 object_observation_keypoints=None,
             )
 
-            if result is not None and result.pose_matrix is not None:
-                return result.pose_matrix, None
+            # The estimator never returns None — on failure it returns an
+            # identity pose with extras["success"] = False, so the success
+            # flag is the only reliable signal.
+            if not result.extras.get("success", False):
+                print(f"   Stage 2: tracking failed "
+                      f"(fitness={result.extras.get('fitness', 0.0):.3f}, "
+                      f"rmse={result.extras.get('rmse', float('inf')):.4f})")
+                return None, None
 
-            return None, None
+            pose_robot = self.camera_extrinsics @ result.pose_matrix
+            return pose_robot, None
 
         except Exception as e:
             print(f"   Stage 2 error: {e}")
             return None, None
 
-    def _stage3_icp_tracking(
-        self,
-        depth: np.ndarray,
-        mask: Optional[np.ndarray],
-        initial_pose: np.ndarray
-    ) -> Optional[np.ndarray]:
-        """
-        Stage 3: Refine pose using ICP tracking.
-
-        Args:
-            depth: Depth image
-            mask: Segmentation mask
-            initial_pose: Initial pose estimate from stage 2
-
-        Returns:
-            Refined 4x4 pose matrix or None on failure
-        """
-        try:
-            # Convert depth to point cloud
-            # inspect the depth and mask visually
-            depth_masked = np.where(mask.astype(bool), depth, 0).astype(np.float32)
-            depth_o3d = o3d.geometry.Image(depth_masked)
-            pcd = o3d.geometry.PointCloud.create_from_depth_image(
-                depth_o3d, self._icp_intrinsics, depth_scale=1000.0  # Orbbec depth is in mm
-            )
-
-            if pcd is None or len(pcd.points) < 100:
-                return initial_pose  # Not enough points, use initial estimate
-
-            # Run ICP alignment
-            # Center the observation point cloud
-            obs_centroid = pcd.get_center()
-            pcd.translate(-obs_centroid)
-
-            # Center the CAD model
-            cad_centered = o3d.geometry.PointCloud(self.cad_pcd)
-            cad_centroid = cad_centered.get_center()
-            cad_centered.translate(-cad_centroid)
-
-            # Run ICP
-            reg_result = o3d.pipelines.registration.registration_icp(
-                cad_centered,
-                pcd,
-                self.cfg.icp.max_correspondence_distance,
-                np.eye(4),
-                o3d.pipelines.registration.TransformationEstimationPointToPoint(),
-                o3d.pipelines.registration.ICPConvergenceCriteria(
-                    max_iteration=self.cfg.icp.max_iteration
-                )
-            )
-
-            # Check ICP fitness
-            if reg_result.fitness < self.cfg.icp.fitness_threshold:
-                print(f"   Stage 3 warning: Low ICP fitness {reg_result.fitness:.3f}")
-                return initial_pose
-
-            # Build final transformation in robot frame
-            # Transform: T = T_cam2robot @ T_centered @ T_icp
-            T_icp = reg_result.transformation
-
-            # Reconstruct pose in camera frame
-            T_cam = np.eye(4)
-            T_cam[:3, :3] = T_icp[:3, :3]
-            T_cam[:3, 3] = T_icp[:3, :3] @ (-cad_centroid) + obs_centroid
-
-            # Transform to robot frame
-            T_robot = self.camera_extrinsics @ T_cam
-
-            return T_robot
-
-        except Exception as e:
-            print(f"   Stage 3 error: {e}")
-            return initial_pose
-
-    def _stage4_contact_rendering(
+    def _stage3_contact_rendering(
         self,
         pose: np.ndarray
     ) -> Optional[Dict[str, np.ndarray]]:
         """
-        Stage 4: Render contact depth patches from CAD and pose.
+        Stage 3: Render contact depth patches from CAD and pose.
 
         Args:
             pose: Object pose in robot frame
@@ -634,18 +548,18 @@ class staticGraspingEvaluationPipeline:
             return depth_patches
 
         except Exception as e:
-            print(f"   Stage 4 error: {e}")
+            print(f"   Stage 3 error: {e}")
             return None
 
-    def _stage5_d2t_conversion(
+    def _stage4_d2t_conversion(
         self,
         contact_depth_patches: Dict[str, np.ndarray]
     ) -> Optional[Dict[str, np.ndarray]]:
         """
-        Stage 5: Convert depth patches to DIGIT tactile signals using D2T UNet.
+        Stage 4: Convert depth patches to DIGIT tactile signals using D2T UNet.
 
         Args:
-            contact_depth_patches: Rendered depth patches from stage 4
+            contact_depth_patches: Rendered depth patches from stage 3
                 Dictionary with 'left' and 'right' keys containing depth arrays
 
         Returns:
@@ -653,7 +567,7 @@ class staticGraspingEvaluationPipeline:
         """
         try:
             if self.d2t_model is None:
-                print("   Stage 5 warning: D2T model not initialized")
+                print("   Stage 4 warning: D2T model not initialized")
                 return None
 
             predicted_signals = {}
@@ -669,7 +583,7 @@ class staticGraspingEvaluationPipeline:
             return predicted_signals
 
         except Exception as e:
-            print(f"   Stage 5 error: {e}")
+            print(f"   Stage 4 error: {e}")
             import traceback
             traceback.print_exc()
             return None
@@ -720,19 +634,19 @@ class staticGraspingEvaluationPipeline:
 
         return depth_input
 
-    def _stage6_force_control(
+    def _stage5_force_control(
         self,
         predicted_digit_signals: Dict[str, np.ndarray]
     ) -> Optional[Dict]:
         """
-        Stage 6: Execute force control using predicted DIGIT signals.
+        Stage 5: Execute force control using predicted DIGIT signals.
 
         Pushes D2T-predicted RGB images into the MockDigitSensors so that the
         Sparsh force controller reads them via get_frame() on the next
         run_model() call.
 
         Args:
-            predicted_digit_signals: Predicted DIGIT RGB images from stage 5
+            predicted_digit_signals: Predicted DIGIT RGB images from stage 4
                 Dictionary with 'left' and 'right' keys, values are uint8 (H,W,3) RGB
 
         Returns:
@@ -761,7 +675,7 @@ class staticGraspingEvaluationPipeline:
             return force_output
 
         except Exception as e:
-            print(f"   Stage 6 error: {e}")
+            print(f"   Stage 5 error: {e}")
             return None
 
     def _check_contact(self, depth_patches: Dict[str, np.ndarray]) -> bool:
@@ -971,12 +885,10 @@ def create_default_config(config_path: str):
             'model_path': '',  # path/to/object_mesh.obj
             'scale': 0.3948  # Convert mm to m
         },
-        'icp': {
-            'voxel_size': 0.005,
-            'max_correspondence_distance': 0.02,
-            'max_iteration': 100,
-            'cad_sample_points': 10000,
-            'fitness_threshold': 0.99
+        'd2t': {
+            'checkpoint_path': '',  # path/to/d2t/checkpoints/best.pt
+            'input_size': [256, 256],
+            'use_colormap': False
         },
         'rendering': {
             'mujoco_scene': '',  # path/to/scene.xml

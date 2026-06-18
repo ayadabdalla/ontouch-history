@@ -13,6 +13,7 @@ Notes:
 # from __future__ import annotations
 from omegaconf import OmegaConf
 import json
+import os
 import random
 from pathlib import Path
 from typing import Tuple
@@ -24,6 +25,7 @@ from tqdm import tqdm  # Add tqdm for progress bars
 
 # ---------- import your dataset (make sure the file is in PYTHONPATH) ----------
 from touch.dataset.d2t_dataset import D2TDataset
+from touch.dataset.splits import load_split, make_instance_discovery, split_instances
 from touch.virtual.model_based.vision2touch.utils.d2t_utils import ensure_dir, psnr, set_seed
 from touch.virtual.model_based.vision2touch.models.d2t import UNet
 
@@ -337,32 +339,62 @@ def run_epoch(
 # ---------- Main ----------
 
 
-# Update the main function to include wandb logging
-def main():
-    cfg_path = "D2T/cfg/train_unet.yaml"
-    args = OmegaConf.load(cfg_path)
-    set_seed(args.seed)
+def build_split_datasets(args):
+    """Build (train, val, test) D2TDatasets from a frozen instance split file.
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    outdir = Path(args.outdir) / run_id
-    ensure_dir(outdir)
-    # Save config
-    with open(outdir / "hparams.json", "w") as f:
-        json.dump(OmegaConf.to_container(args, resolve=True), f, indent=2)
+    Controlled by the ``split`` config block:
+      file                 path to the frozen split YAML (see touch/dataset/splits.py)
+      holdout_type         LOTO fold: exclude this type from train/val and test on
+                           its dev (train+val role) instances instead
+      eval_test            evaluate on the frozen 'test' role instances — final
+                           run only, after all development is frozen
+      include_val_in_train fold val instances back into train (final run only;
+                           val-based checkpoint selection is meaningless then —
+                           train for a fixed epoch budget chosen beforehand)
+    """
+    split = load_split(args.split.file)
+    holdout = args.split.get("holdout_type", None)
+    eval_test = bool(args.split.get("eval_test", False))
+    include_val_in_train = bool(args.split.get("include_val_in_train", False))
+    exclude = (holdout,) if holdout else ()
 
-    # Initialize wandb
-    wandb.init(
-        group="touch_utn",
-        project="depth_to_touch",
-        config=OmegaConf.to_container(args, resolve=True),
-        name=outdir.name,
-        tags=["2026-02-16"],
-    )
-    # Save the raw YAML config file to wandb
-    wandb.save(cfg_path, policy="now")
+    train_roles = ("train", "val") if include_val_in_train else ("train",)
+    train_insts = split_instances(split, train_roles, exclude_types=exclude)
+    val_insts = split_instances(split, "val", exclude_types=exclude)
+    if holdout:
+        test_insts = split_instances(split, ("train", "val"), only_types=(holdout,))
+        if not test_insts:
+            raise ValueError(f"holdout_type '{holdout}' has no dev instances in {args.split.file}")
+    elif eval_test:
+        test_insts = split_instances(split, "test")
+    else:
+        # Development: never touch the test role; report val twice instead.
+        test_insts = val_insts
 
-    # Build dataset
+    def build(instances):
+        return D2TDataset(
+            source=args.base,
+            discovery=make_instance_discovery(instances),
+            contact_max_m=args.contact_max_m,
+            far_clip_m=args.far_clip_m,
+            side=args.side,
+            require_both_contact=args.require_both_contact,
+            subtract_background=args.subtract_background,
+            rotate_180=True,
+            use_colormap=args.use_colormap,
+            resize_to=tuple(args.img_size),
+        )
+
+    print(f"[split] file={args.split.file} holdout_type={holdout} eval_test={eval_test}")
+    print(f"[split] train instances: {sorted(train_insts)}")
+    print(f"[split] val instances:   {sorted(val_insts)}")
+    print(f"[split] test instances:  {sorted(test_insts)}")
+    return build(train_insts), build(val_insts), build(test_insts)
+
+
+def build_random_sample_datasets(args):
+    """Legacy random sample-level split. Leaks temporally adjacent frames across
+    splits — use the frozen instance split (``split.file``) for any reportable run."""
     ds_full = D2TDataset(
         source=args.base,
         contact_max_m=args.contact_max_m,
@@ -406,9 +438,40 @@ def main():
         val_idx = idx[n_train : n_train + n_val]
         test_idx = idx[n_train + n_val :]
 
-    ds_train = Subset(ds_full, train_idx)
-    ds_val = Subset(ds_full, val_idx)
-    ds_test = Subset(ds_full, test_idx)
+    return Subset(ds_full, train_idx), Subset(ds_full, val_idx), Subset(ds_full, test_idx)
+
+
+# Update the main function to include wandb logging
+def main(args, cfg_path: str | None = None) -> dict:
+    set_seed(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    run_name = args.get("run_name", None)
+    outdir = Path(args.outdir) / (f"{run_name}_{run_id}" if run_name else run_id)
+    ensure_dir(outdir)
+    # Save config
+    with open(outdir / "hparams.json", "w") as f:
+        json.dump(OmegaConf.to_container(args, resolve=True), f, indent=2)
+
+    # Initialize wandb
+    wandb.init(
+        group="touch_utn",
+        project="depth_to_touch",
+        config=OmegaConf.to_container(args, resolve=True),
+        name=outdir.name,
+        tags=["2026-02-16"],
+    )
+    if cfg_path:
+        # Save the raw YAML config file to wandb
+        wandb.save(cfg_path, policy="now")
+
+    # Build datasets: frozen instance split when configured, legacy random otherwise
+    if args.get("split", None) and args.split.get("file", None):
+        ds_train, ds_val, ds_test = build_split_datasets(args)
+    else:
+        ds_train, ds_val, ds_test = build_random_sample_datasets(args)
+    print(f"[train] samples: train={len(ds_train)} val={len(ds_val)} test={len(ds_test)}")
 
     in_ch = 3 if args.use_colormap else 1
 
@@ -582,6 +645,17 @@ def main():
     # Finish wandb run
     wandb.finish()
 
+    return {
+        "outdir": str(outdir),
+        "best_val_l1": best_val,
+        "test_l1": test_l1,
+        "test_psnr": test_psnr,
+        "n_train": len(ds_train),
+        "n_val": len(ds_val),
+        "n_test": len(ds_test),
+    }
+
 
 if __name__ == "__main__":
-    main()
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../cfg/train_unet.yaml")
+    main(OmegaConf.load(cfg_path), cfg_path)

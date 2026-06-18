@@ -1,5 +1,13 @@
 from .discovery import D2TRecordingPaths, DiscoveryProtocol, RecordingPaths, discover_interactive_controller
 from .d2t_dataset import D2TDataset
+from .splits import (
+    instance_of,
+    load_split,
+    make_instance_discovery,
+    split_instances,
+    split_types,
+    type_of,
+)
 
 __all__ = [
     "RecordingPaths",
@@ -7,4 +15,10 @@ __all__ = [
     "DiscoveryProtocol",
     "discover_interactive_controller",
     "D2TDataset",
+    "load_split",
+    "split_instances",
+    "split_types",
+    "make_instance_discovery",
+    "instance_of",
+    "type_of",
 ]
