@@ -42,7 +42,7 @@ class _DigitRPCHandler:
         self._latest_jpeg: Optional[bytes] = None   # encoded once per captured frame
         self._jpeg_quality = int(jpeg_quality)
         self._seq = 0                                # increments on every new frame
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()           # guards state + signals new frames
         self._streaming = False
         self._thread: Optional[threading.Thread] = None
 
@@ -74,7 +74,7 @@ class _DigitRPCHandler:
     # ── frame access ─────────────────────────────────────────────────────────
 
     def get_frame(self) -> dict:
-        with self._lock:
+        with self._cond:
             frame = self._latest_frame
             seq = self._seq
         if frame is None:
@@ -94,7 +94,7 @@ class _DigitRPCHandler:
         per-request encode. A caller requesting a different quality triggers a
         one-off re-encode from the cached raw frame.
         """
-        with self._lock:
+        with self._cond:
             seq = self._seq
             if quality is None or int(quality) == self._jpeg_quality:
                 jpeg = self._latest_jpeg
@@ -111,6 +111,30 @@ class _DigitRPCHandler:
             jpeg = buf.tobytes()
         return {"data": xmlrpc.client.Binary(jpeg), "seq": seq}
 
+    def get_frame_jpeg_after(self, last_seq: int = -1, timeout_ms: int = 1000) -> dict:
+        """Block until a frame newer than last_seq exists, then return it (JPEG).
+
+        Lets a streaming client issue exactly one request per delivered frame
+        instead of polling — no redundant fetches starving the capture loop, so
+        the client receives the full capture rate at minimum request load. On
+        timeout, returns the current frame (its seq may still equal last_seq).
+        """
+        with self._cond:
+            self._cond.wait_for(
+                lambda: self._seq > last_seq, timeout=max(0.0, timeout_ms / 1000.0)
+            )
+            seq = self._seq
+            jpeg = self._latest_jpeg
+            frame = None if jpeg is not None else self._latest_frame
+        if jpeg is None and frame is None:
+            return {"error": "no frame yet — sensor may still be initializing"}
+        if jpeg is None:
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality])
+            if not ok:
+                return {"error": "JPEG encoding failed"}
+            jpeg = buf.tobytes()
+        return {"data": xmlrpc.client.Binary(jpeg), "seq": seq}
+
     def set_intensity_rgb(self, r: int, g: int, b: int) -> dict:
         try:
             self._sensor.set_intensity_rgb(r, g, b)
@@ -120,7 +144,7 @@ class _DigitRPCHandler:
 
     def get_frame_meta(self) -> dict:
         """Return shape and dtype without the pixel data (for client setup)."""
-        with self._lock:
+        with self._cond:
             frame = self._latest_frame
         if frame is None:
             return {"error": "no frame yet"}
@@ -128,7 +152,7 @@ class _DigitRPCHandler:
 
     def get_seq(self) -> int:
         """Latest frame sequence number (0 until the first frame arrives)."""
-        with self._lock:
+        with self._cond:
             return self._seq
 
     # ── internal streaming ────────────────────────────────────────────────────
@@ -155,10 +179,11 @@ class _DigitRPCHandler:
                         ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality]
                     )
                     jpeg = buf.tobytes() if ok else None
-                    with self._lock:
+                    with self._cond:
                         self._latest_frame = frame
                         self._latest_jpeg = jpeg
                         self._seq += 1
+                        self._cond.notify_all()   # wake any blocked long-poll waiters
             except Exception:
                 traceback.print_exc()
 
@@ -202,7 +227,7 @@ class DigitRPCServer:
         )
         self._server.allow_reuse_address = True
 
-        for method in ("connect","ping", "get_serial", "get_frame", "get_frame_jpeg", "get_frame_meta", "get_seq", "set_intensity_rgb"):
+        for method in ("connect", "ping", "get_serial", "get_frame", "get_frame_jpeg", "get_frame_jpeg_after", "get_frame_meta", "get_seq", "set_intensity_rgb"):
             self._server.register_function(getattr(self._handler, method), method)
 
         print(f"[DigitRPCServer] Initialized for serial={serial} on {host}:{port}")

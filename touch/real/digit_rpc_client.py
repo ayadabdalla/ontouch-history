@@ -115,25 +115,49 @@ class RemoteDigitSensor(TactileSensorInterface):
         # not safe to share with the control-path proxy across threads.
         proxy = xmlrpc.client.ServerProxy(self._url, allow_none=True)
         period = 1.0 / self._prefetch_fps if self._prefetch_fps > 0 else 0.0
+        use_longpoll = True   # server blocks until a new frame: 1 request per frame
+        last_seq = -1
         while self._running:
             t0 = time.monotonic()
             try:
-                result = proxy.get_frame_jpeg(self._jpeg_quality)
+                if use_longpoll:
+                    try:
+                        result = proxy.get_frame_jpeg_after(last_seq, 1000)
+                    except xmlrpc.client.Fault:
+                        # Server predates long-poll — fall back to paced polling.
+                        use_longpoll = False
+                        continue
+                else:
+                    result = proxy.get_frame_jpeg(self._jpeg_quality)
                 if isinstance(result, dict) and "error" not in result:
-                    seq = result.get("seq")
-                    if seq is None or seq != self._cached_seq:
-                        buf = np.frombuffer(result["data"].data, dtype=np.uint8)
-                        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-                        with self._frame_lock:
-                            self._cached = frame
-                            self._cached_seq = seq if seq is not None else self._cached_seq + 1
+                    new_seq = self._cache_decoded(result)
+                    if new_seq is not None:
+                        last_seq = new_seq
             except Exception:
                 # Transient network/server hiccup — keep the last good frame and retry.
                 time.sleep(0.05)
-            if period:
+            # Long-poll blocks server-side, so it self-paces; only the polling
+            # fallback needs client-side rate limiting.
+            if not use_longpoll and period:
                 dt = time.monotonic() - t0
                 if dt < period:
                     time.sleep(period - dt)
+
+    def _cache_decoded(self, result: dict) -> Optional[int]:
+        """Decode the JPEG payload into the frame cache; returns its seq.
+
+        Skips the decode when the seq is unchanged (e.g. a long-poll that timed
+        out without a new frame), so a stalled stream costs nothing.
+        """
+        seq = result.get("seq")
+        if seq is not None and seq == self._cached_seq:
+            return seq
+        buf = np.frombuffer(result["data"].data, dtype=np.uint8)
+        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        with self._frame_lock:
+            self._cached = frame
+            self._cached_seq = seq if seq is not None else self._cached_seq + 1
+            return self._cached_seq
 
     def _read_cached(self, block_for_first: bool) -> Optional[np.ndarray]:
         deadline = time.monotonic() + self._first_frame_timeout
