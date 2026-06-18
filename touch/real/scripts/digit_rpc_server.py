@@ -13,6 +13,8 @@ Usage:
 
 import argparse
 import signal
+import socket
+import socketserver
 import sys
 import threading
 import traceback
@@ -27,14 +29,19 @@ from touch.real.digit import DigitSensor
 
 _DEFAULT_HOST = "0.0.0.0"
 _DEFAULT_PORT = 9100
+_DEFAULT_JPEG_QUALITY = 85
 
 
 class _DigitRPCHandler:
     """XML-RPC callable surface. Holds sensor + streaming state."""
 
-    def __init__(self, serial: str, name: Optional[str] = None, intensity_rgb=None) -> None:
+    def __init__(self, serial: str, name: Optional[str] = None, intensity_rgb=None,
+                 jpeg_quality: int = _DEFAULT_JPEG_QUALITY) -> None:
         self._sensor = DigitSensor(serial=serial, name=name, intensity_rgb=intensity_rgb)
         self._latest_frame: Optional[np.ndarray] = None
+        self._latest_jpeg: Optional[bytes] = None   # encoded once per captured frame
+        self._jpeg_quality = int(jpeg_quality)
+        self._seq = 0                                # increments on every new frame
         self._lock = threading.Lock()
         self._streaming = False
         self._thread: Optional[threading.Thread] = None
@@ -69,24 +76,40 @@ class _DigitRPCHandler:
     def get_frame(self) -> dict:
         with self._lock:
             frame = self._latest_frame
+            seq = self._seq
         if frame is None:
             return {"error": "no frame yet — sensor may still be initializing"}
         return {
             "data": xmlrpc.client.Binary(frame.tobytes()),
             "shape": list(frame.shape),
             "dtype": str(frame.dtype),
+            "seq": seq,
         }
 
-    def get_frame_jpeg(self, quality: int = 85) -> dict:
-        """Return the latest frame as JPEG bytes — much smaller than raw."""
+    def get_frame_jpeg(self, quality: Optional[int] = None) -> dict:
+        """Return the latest frame as JPEG bytes — much smaller than raw.
+
+        The stream loop encodes each captured frame once at the server's
+        configured quality, so the common case returns a cached buffer with no
+        per-request encode. A caller requesting a different quality triggers a
+        one-off re-encode from the cached raw frame.
+        """
         with self._lock:
-            frame = self._latest_frame
-        if frame is None:
+            seq = self._seq
+            if quality is None or int(quality) == self._jpeg_quality:
+                jpeg = self._latest_jpeg
+                frame = None if jpeg is not None else self._latest_frame
+            else:
+                jpeg = None
+                frame = self._latest_frame
+        if jpeg is None and frame is None:
             return {"error": "no frame yet — sensor may still be initializing"}
-        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
-        if not ok:
-            return {"error": "JPEG encoding failed"}
-        return {"data": xmlrpc.client.Binary(buf.tobytes())}
+        if jpeg is None:
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+            if not ok:
+                return {"error": "JPEG encoding failed"}
+            jpeg = buf.tobytes()
+        return {"data": xmlrpc.client.Binary(jpeg), "seq": seq}
 
     def set_intensity_rgb(self, r: int, g: int, b: int) -> dict:
         try:
@@ -102,6 +125,11 @@ class _DigitRPCHandler:
         if frame is None:
             return {"error": "no frame yet"}
         return {"shape": list(frame.shape), "dtype": str(frame.dtype)}
+
+    def get_seq(self) -> int:
+        """Latest frame sequence number (0 until the first frame arrives)."""
+        with self._lock:
+            return self._seq
 
     # ── internal streaming ────────────────────────────────────────────────────
 
@@ -123,27 +151,58 @@ class _DigitRPCHandler:
             try:
                 frame = self._sensor.get_frame()
                 if frame is not None:
+                    ok, buf = cv2.imencode(
+                        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality]
+                    )
+                    jpeg = buf.tobytes() if ok else None
                     with self._lock:
                         self._latest_frame = frame
+                        self._latest_jpeg = jpeg
+                        self._seq += 1
             except Exception:
                 traceback.print_exc()
+
+
+class _ThreadingXMLRPCServer(socketserver.ThreadingMixIn, xmlrpc.server.SimpleXMLRPCServer):
+    """One thread per connection so a slow request can't block the others, and
+    so the streaming loop and client polling never serialize behind each other.
+    Disables Nagle on each accepted socket — with keep-alive, small request +
+    larger response patterns otherwise hit delayed-ACK stalls."""
+
+    daemon_threads = True
+    # Don't join per-connection threads on shutdown: with keep-alive they block
+    # reading the next request until the client closes. They're daemons anyway.
+    block_on_close = False
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return sock, addr
 
 
 class DigitRPCServer:
     class _RequestHandler(xmlrpc.server.SimpleXMLRPCRequestHandler):
         rpc_paths = ("/RPC2",)
+        # HTTP/1.1 keeps the TCP connection open across calls. Without this the
+        # default HTTP/1.0 closes after every reply, so each frame pays a fresh
+        # TCP handshake (and, behind socat ...,fork, a freshly forked process).
+        protocol_version = "HTTP/1.1"
 
-    def __init__(self, serial: str, host: str = _DEFAULT_HOST, port: int = _DEFAULT_PORT, intensity_rgb=None) -> None:
-        self._handler = _DigitRPCHandler(serial=serial, intensity_rgb=intensity_rgb)
-        self._server = xmlrpc.server.SimpleXMLRPCServer(
+    def __init__(self, serial: str, host: str = _DEFAULT_HOST, port: int = _DEFAULT_PORT,
+                 intensity_rgb=None, jpeg_quality: int = _DEFAULT_JPEG_QUALITY) -> None:
+        self._handler = _DigitRPCHandler(serial=serial, intensity_rgb=intensity_rgb, jpeg_quality=jpeg_quality)
+        self._server = _ThreadingXMLRPCServer(
             (host, port),
             requestHandler=self._RequestHandler,
             allow_none=True,
-            logRequests=True,
+            logRequests=False,  # per-frame stderr logging is pure overhead online
         )
         self._server.allow_reuse_address = True
 
-        for method in ("connect", "disconnect", "ping", "get_serial", "get_frame", "get_frame_jpeg", "get_frame_meta", "set_intensity_rgb"):
+        for method in ("connect", "disconnect", "ping", "get_serial", "get_frame", "get_frame_jpeg", "get_frame_meta", "get_seq", "set_intensity_rgb"):
             self._server.register_function(getattr(self._handler, method), method)
 
         print(f"[DigitRPCServer] Initialized for serial={serial} on {host}:{port}")
@@ -174,6 +233,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--intensity-r", type=int, metavar="0-15", help="Red LED intensity (0–15)")
     p.add_argument("--intensity-g", type=int, metavar="0-15", help="Green LED intensity (0–15)")
     p.add_argument("--intensity-b", type=int, metavar="0-15", help="Blue LED intensity (0–15)")
+    p.add_argument("--jpeg-quality", type=int, default=_DEFAULT_JPEG_QUALITY, metavar="1-100",
+                   help=f"Server-side JPEG quality for streamed frames (default: {_DEFAULT_JPEG_QUALITY})")
     return p
 
 
@@ -185,7 +246,8 @@ def main() -> None:
         g = args.intensity_g if args.intensity_g is not None else 15
         b = args.intensity_b if args.intensity_b is not None else 15
         intensity_rgb = (r, g, b)
-    server = DigitRPCServer(serial=args.serial, host=args.host, port=args.port, intensity_rgb=intensity_rgb)
+    server = DigitRPCServer(serial=args.serial, host=args.host, port=args.port,
+                            intensity_rgb=intensity_rgb, jpeg_quality=args.jpeg_quality)
 
     def _shutdown(sig, frame):
         print(f"\n[DigitRPCServer] Signal {sig} received, shutting down...")

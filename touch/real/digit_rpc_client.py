@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 import xmlrpc.client
 from typing import Optional
 
@@ -19,6 +21,12 @@ class RemoteDigitSensor(TactileSensorInterface):
     The remote machine runs touch/real/scripts/digit_rpc_server.py, which owns
     the USB connection and streams frames. This client fetches them over XML-RPC.
 
+    By default a background thread continuously prefetches the latest frame and
+    caches it locally, so get_frame() returns immediately without paying a
+    network round trip on the caller's hot path — the consumer's loop rate is
+    decoupled from the link RTT. Set prefetch=False to fetch synchronously on
+    every get_frame() instead (one round trip per call).
+
     Usage:
         sensor = RemoteDigitSensor(host="192.168.1.10", port=9100)
         sensor.connect()
@@ -31,12 +39,24 @@ class RemoteDigitSensor(TactileSensorInterface):
         port: int = _DEFAULT_PORT,
         preprocessing: Optional[PreprocessingInterface] = None,
         jpeg_quality: int = 85,
+        prefetch: bool = True,
+        prefetch_fps: float = 120.0,
+        first_frame_timeout: float = 5.0,
     ) -> None:
         super().__init__(preprocessing=preprocessing)
         self._url = f"http://{host}:{port}/RPC2"
         self._proxy = xmlrpc.client.ServerProxy(self._url, allow_none=True)
         self._serial: Optional[str] = None
         self._jpeg_quality = jpeg_quality
+
+        self._prefetch = prefetch
+        self._prefetch_fps = prefetch_fps
+        self._first_frame_timeout = first_frame_timeout
+        self._frame_lock = threading.Lock()
+        self._cached: Optional[np.ndarray] = None
+        self._cached_seq: int = -1
+        self._running = False
+        self._stream_thread: Optional[threading.Thread] = None
 
     # ── TactileSensorInterface ────────────────────────────────────────────────
 
@@ -45,7 +65,8 @@ class RemoteDigitSensor(TactileSensorInterface):
 
         The server connects to the physical sensor at startup; this method does
         NOT trigger a server-side reconnect (which would cause a USB reconnect
-        cycle on an already-streaming sensor).
+        cycle on an already-streaming sensor). When prefetch is enabled it also
+        starts the background frame-prefetch thread.
         """
         if not self.ping():
             raise RuntimeError(
@@ -53,24 +74,87 @@ class RemoteDigitSensor(TactileSensorInterface):
                 "check that digit_rpc_server.py is running."
             )
         self._serial = self._proxy.get_serial()
+        if self._prefetch:
+            self._start_prefetch()
 
     def disconnect(self) -> None:
+        self._stop_prefetch()
         try:
             self._proxy.disconnect()
         except Exception:
             pass
 
     def _get_raw_frame(self) -> np.ndarray:
-        result = self._proxy.get_frame_jpeg(self._jpeg_quality)
-        if isinstance(result, dict) and "error" in result:
-            raise RuntimeError(f"Remote get_frame failed: {result['error']}")
-        buf = np.frombuffer(result["data"].data, dtype=np.uint8)
-        return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if self._prefetch:
+            frame = self._read_cached(block_for_first=True)
+            if frame is not None:
+                return frame
+            # Prefetch thread not producing yet — fall through to a sync fetch.
+        return self._fetch_sync()
 
     def get_serial(self) -> str:
         if self._serial is None:
             self._serial = self._proxy.get_serial()
         return self._serial
+
+    # ── prefetch ──────────────────────────────────────────────────────────────
+
+    def _start_prefetch(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._stream_thread = threading.Thread(
+            target=self._prefetch_loop, name="digit-prefetch", daemon=True
+        )
+        self._stream_thread.start()
+
+    def _stop_prefetch(self) -> None:
+        self._running = False
+        if self._stream_thread is not None:
+            self._stream_thread.join(timeout=2.0)
+            self._stream_thread = None
+
+    def _prefetch_loop(self) -> None:
+        # The prefetch thread owns its own ServerProxy: an xmlrpc connection is
+        # not safe to share with the control-path proxy across threads.
+        proxy = xmlrpc.client.ServerProxy(self._url, allow_none=True)
+        period = 1.0 / self._prefetch_fps if self._prefetch_fps > 0 else 0.0
+        while self._running:
+            t0 = time.monotonic()
+            try:
+                result = proxy.get_frame_jpeg(self._jpeg_quality)
+                if isinstance(result, dict) and "error" not in result:
+                    seq = result.get("seq")
+                    if seq is None or seq != self._cached_seq:
+                        buf = np.frombuffer(result["data"].data, dtype=np.uint8)
+                        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                        with self._frame_lock:
+                            self._cached = frame
+                            self._cached_seq = seq if seq is not None else self._cached_seq + 1
+            except Exception:
+                # Transient network/server hiccup — keep the last good frame and retry.
+                time.sleep(0.05)
+            if period:
+                dt = time.monotonic() - t0
+                if dt < period:
+                    time.sleep(period - dt)
+
+    def _read_cached(self, block_for_first: bool) -> Optional[np.ndarray]:
+        deadline = time.monotonic() + self._first_frame_timeout
+        while True:
+            with self._frame_lock:
+                if self._cached is not None:
+                    return self._cached.copy()
+            if not block_for_first or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.002)
+
+    def _fetch_sync(self) -> np.ndarray:
+        result = self._proxy.get_frame_jpeg(self._jpeg_quality)
+        if isinstance(result, dict) and "error" in result:
+            raise RuntimeError(f"Remote get_frame failed: {result['error']}")
+        buf = np.frombuffer(result["data"].data, dtype=np.uint8)
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)
 
     # ── extras ───────────────────────────────────────────────────────────────
 
