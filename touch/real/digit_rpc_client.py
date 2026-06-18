@@ -40,7 +40,9 @@ class RemoteDigitSensor(TactileSensorInterface):
         preprocessing: Optional[PreprocessingInterface] = None,
         jpeg_quality: int = 85,
         prefetch: bool = True,
-        prefetch_fps: float = 120.0,
+        prefetch_fps: float = 90.0,   # only used in the polling fallback; kept just
+                                      # above the ~60 fps capture rate so it catches
+                                      # every frame without starving the capture loop
         first_frame_timeout: float = 5.0,
     ) -> None:
         super().__init__(preprocessing=preprocessing)
@@ -92,6 +94,13 @@ class RemoteDigitSensor(TactileSensorInterface):
         if self._serial is None:
             self._serial = self._proxy.get_serial()
         return self._serial
+
+    @property
+    def frame_seq(self) -> int:
+        """Sequence number of the most recently cached frame — advances once per
+        delivered frame. -1 before the first frame, or when prefetch is disabled.
+        Lets a consumer detect a genuinely new frame without diffing pixels."""
+        return self._cached_seq
 
     # ── prefetch ──────────────────────────────────────────────────────────────
 
