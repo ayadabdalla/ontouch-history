@@ -8,6 +8,7 @@ import time
 import traceback
 from typing import Optional, Tuple
 
+import cv2
 import numpy as np
 
 from digit_interface import Digit
@@ -191,6 +192,21 @@ class DigitSensor(TactileSensorInterface):
                 return True
         return False
 
+    def _minimize_capture_latency(self) -> None:
+        """Cap the driver's capture queue to 1 frame so read() returns the freshest
+        frame instead of draining a backlog. digit-interface opens the device with
+        the default (multi-frame) buffer, which adds steady-state latency if the
+        consumer ever reads below the camera's frame rate. We reach into the
+        underlying cv2.VideoCapture (name-mangled as _Digit__dev) and set it
+        post-open — best effort, since not every backend honors it after open."""
+        cap = getattr(self._digit, "_Digit__dev", None)
+        if cap is None:
+            return
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+
     def _reconnect_with_backoff(self) -> None:
         delay = _RECONNECT_BASE_DELAY
         attempt = 1
@@ -202,6 +218,7 @@ class DigitSensor(TactileSensorInterface):
                     continue
                 self._digit = self._make_digit()
                 self._digit.connect()
+                self._minimize_capture_latency()
                 if self._intensity_rgb is not None:
                     self._digit.set_intensity_rgb(*self._intensity_rgb)
                 self._last_fp = None
