@@ -202,7 +202,7 @@ class DigitRPCServer:
         )
         self._server.allow_reuse_address = True
 
-        for method in ("connect", "disconnect", "ping", "get_serial", "get_frame", "get_frame_jpeg", "get_frame_meta", "get_seq", "set_intensity_rgb"):
+        for method in ("connect","ping", "get_serial", "get_frame", "get_frame_jpeg", "get_frame_meta", "get_seq", "set_intensity_rgb"):
             self._server.register_function(getattr(self._handler, method), method)
 
         print(f"[DigitRPCServer] Initialized for serial={serial} on {host}:{port}")

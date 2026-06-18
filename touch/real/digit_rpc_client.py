@@ -79,10 +79,6 @@ class RemoteDigitSensor(TactileSensorInterface):
 
     def disconnect(self) -> None:
         self._stop_prefetch()
-        try:
-            self._proxy.disconnect()
-        except Exception:
-            pass
 
     def _get_raw_frame(self) -> np.ndarray:
         if self._prefetch:
