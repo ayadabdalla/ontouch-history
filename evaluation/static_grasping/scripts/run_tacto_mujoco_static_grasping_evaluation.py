@@ -58,7 +58,7 @@ from core.pointcloud import make_o3d_intrinsics
 from touch.force.sparsh.digit_force_estimation import demo as create_force_controller
 
 # Robot client
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 
 # Depth patch renderer utilities (for arm mapping / gripper helpers)
 from touch.virtual.model_based.vision2touch.depth_patch.robot_renderer_utils import choose_arm_mapping
@@ -91,7 +91,7 @@ class TactoMujocoEvaluationPipeline:
 
         # Devices
         self.orbbec_camera: Optional[OrbbecCamera] = None
-        self.robot: Optional[RPCClient] = None
+        self.robot: Optional[FrankaRPCClient] = None
 
         # Vision components
         self.sam3_segmentator: Optional[SAM3Segmentator] = None
@@ -195,7 +195,7 @@ class TactoMujocoEvaluationPipeline:
             print("   Warning: extrinsics not found, using identity")
 
     def _initialize_robot(self):
-        self.robot = RPCClient(self.cfg.robot.url)
+        self.robot = FrankaRPCClient(self.cfg.robot.url)
         self.robot.call("set_guiding_mode", bool(True))
 
     def _initialize_tracking(self):

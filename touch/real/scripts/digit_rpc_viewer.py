@@ -162,11 +162,15 @@ def _run_gui_mjpeg(cap: cv2.VideoCapture, meter: _Meter, thresh: float,
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     t_start = last_save = time.monotonic()
     seq = 0
+    prev_fp = None
     while True:
         ret, frame = cap.read()
         if not ret:
             continue
-        seq += 1
+        fp = frame[frame.shape[0] // 2].tobytes()  # middle row as change fingerprint
+        if fp != prev_fp:
+            seq += 1
+            prev_fp = fp
         meter.update(frame, seq)
         disp = _annotate(frame, meter.fps, meter.delta, meter.delta > thresh)
         cv2.imshow(win, disp)
@@ -188,11 +192,15 @@ def _run_console_mjpeg(cap: cv2.VideoCapture, meter: _Meter, thresh: float,
     t_start = time.monotonic()
     last_print = last_save = 0.0
     seq = 0
+    prev_fp = None
     try:
         while True:
             ret, frame = cap.read()
             if ret:
-                seq += 1
+                fp = frame[frame.shape[0] // 2].tobytes()
+                if fp != prev_fp:
+                    seq += 1
+                    prev_fp = fp
                 meter.update(frame, seq)
             now = time.monotonic()
             if save_path and ret and now - last_save >= 0.2:

@@ -4,7 +4,7 @@ import os
 
 # Add parent directory to path to import clients
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../'))
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -20,7 +20,7 @@ ROBOT_URL = "http://10.42.0.175:9000/RPC2"
 
 def main():
     logger.info("Connecting to robot via RPC...")
-    robot = RPCClient(ROBOT_URL)
+    robot = FrankaRPCClient(ROBOT_URL)
     
     try:
         result = robot.call("automatic_error_recovery")

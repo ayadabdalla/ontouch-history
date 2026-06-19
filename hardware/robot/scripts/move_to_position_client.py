@@ -9,14 +9,14 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../')))
 
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 
 def main():
     # Create RPC client - adjust the IP address to match your server
     server_url = "http://10.42.0.175:9000/RPC2"
     
     print(f"Connecting to robot server at {server_url}")
-    robot = RPCClient(server_url)
+    robot = FrankaRPCClient(server_url)
     
     try:
         # Get the current pose to extract orientation

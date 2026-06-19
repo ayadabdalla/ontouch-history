@@ -25,7 +25,7 @@ JOINT_LIMITS_LOWER = np.array([-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0
 JOINT_LIMITS_UPPER = np.array([2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973])
 
 
-class RPCServer:
+class FrankaRPCServer:
     class RequestHandler(xmlrpc.server.SimpleXMLRPCRequestHandler):
         rpc_paths = ('/RPC2',)
 
@@ -743,7 +743,7 @@ class RPCServer:
 
 
 def main():
-    server = RPCServer(host='0.0.0.0', port=config.port)
+    server = FrankaRPCServer(host='0.0.0.0', port=config.port)
 
     def signal_handler(sig, frame):
         print("\nCtrl+C detected! Performing cleanup...")

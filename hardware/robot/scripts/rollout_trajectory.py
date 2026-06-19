@@ -7,7 +7,7 @@ import time
 # Add parent directory to path to import clients
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../'))
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -61,7 +61,7 @@ def moving_average(data, window_size=5):
 
 def main():
     logger.info("Connecting to robot via RPC...")
-    robot = RPCClient(ROBOT_URL)
+    robot = FrankaRPCClient(ROBOT_URL)
     
     try:
         # Test connection

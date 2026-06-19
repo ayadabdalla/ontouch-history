@@ -5,7 +5,7 @@ import numpy as np
 import yaml
 import os
 from omegaconf import OmegaConf
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 import logging
 from hardware.cameras.realsense import RealSenseCamera
 from hardware.cameras.orbbec import OrbbecCamera
@@ -359,7 +359,7 @@ class RobotInterface:
     def connect(self):
         """Connect to the robot"""
         print("Connecting to robot...")
-        self.robot = RPCClient(self.robot_url)
+        self.robot = FrankaRPCClient(self.robot_url)
         print("Connected to robot.")
         return self.robot
     

@@ -7,14 +7,14 @@ import os
 import xmlrpc.client
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../')))
 
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 
 def main():
     # Create RPC client - adjust the IP address to match your server
     server_url = "http://10.42.0.175:9000/RPC2"  # Default from rpc_client.py example
     
     print(f"Connecting to robot server at {server_url}")
-    robot = RPCClient(server_url)
+    robot = FrankaRPCClient(server_url)
     
     try:
         # Get the current pose

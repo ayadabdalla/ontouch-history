@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bastion_proxy.py — userspace "GatewayPorts": re-expose a localhost-only SSH reverse
+ssh_tunnel_relay.py — userspace "GatewayPorts": re-expose a localhost-only SSH reverse
 tunnel on a public port. Run ON THE BASTION (the forward target is 127.0.0.1).
 
 Setup:
@@ -12,8 +12,8 @@ Setup:
 
     # on the dev container — point the robot client at the proxy:
     ONTOUCH_ROBOT_URL=http://<bastion>:9002/RPC2 \
-        python -c "from hardware.robot.rpc_client import RPCClient; \
-                   print(RPCClient().call('get_pose_matrix'))"
+        python -c "from hardware.robot.franka_rpc_client import FrankaRPCClient; \
+                   print(FrankaRPCClient().call('get_pose_matrix'))"
 
 --forward-to MUST match ssh -R's listen port (9001); --listen is what the dev
 container dials. If the bastion's sshd has `GatewayPorts yes`, this proxy is unnecessary.

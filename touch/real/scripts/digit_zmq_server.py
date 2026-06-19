@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""
+DIGIT tactile sensor ZMQ server.
+
+Runs on the machine physically connected to the DIGIT sensor. Publishes
+JPEG frames over a ZMQ PUB socket and handles control requests over a ZMQ
+REP socket. Replaces the XML-RPC server.
+
+Frame message (multipart on PUB):
+    [b"digit", struct.pack("!I", seq), jpeg_bytes]
+
+Control protocol (REP, JSON):
+    {"cmd": "ping"}                         → {"ok": true}
+    {"cmd": "get_serial"}                   → {"serial": "D12345"}
+    {"cmd": "set_intensity", "r":, "g":, "b":} → {"ok": true} | {"error": "..."}
+
+Usage:
+    python digit_zmq_server.py --serial D12345
+    python digit_zmq_server.py --serial D12345 --host 0.0.0.0 --port 9100
+"""
+
+import argparse
+import struct
+import sys
+import threading
+import traceback
+from typing import Optional
+
+import cv2
+import zmq
+
+from touch.real.digit import DigitSensor
+
+_DEFAULT_HOST = "0.0.0.0"
+_DEFAULT_PORT = 9100
+_DEFAULT_JPEG_QUALITY = 85
+_TOPIC = b"digit"
+
+
+class DigitZMQServer:
+    """Streams DIGIT frames over ZMQ PUB; handles control via ZMQ REP.
+
+    pub_port (--port):        frame stream
+    rep_port (--port + 1):   control interface
+    """
+
+    def __init__(self, serial: str, host: str = _DEFAULT_HOST,
+                 pub_port: int = _DEFAULT_PORT,
+                 intensity_rgb=None,
+                 jpeg_quality: int = _DEFAULT_JPEG_QUALITY) -> None:
+        self._sensor = DigitSensor(serial=serial, intensity_rgb=intensity_rgb)
+        self._jpeg_quality = jpeg_quality
+        self._rep_port = pub_port + 1
+
+        self._ctx = zmq.Context()
+
+        self._pub = self._ctx.socket(zmq.PUB)
+        self._pub.setsockopt(zmq.SNDHWM, 2)  # never buffer stale frames
+        self._pub.bind(f"tcp://{host}:{pub_port}")
+
+        self._rep = self._ctx.socket(zmq.REP)
+        self._rep.bind(f"tcp://{host}:{self._rep_port}")
+
+        self._running = False
+        self._seq = 0
+
+        print(f"[DigitZMQServer] pub=tcp://{host}:{pub_port}  rep=tcp://{host}:{self._rep_port}")
+
+    def start(self) -> None:
+        self._sensor.connect()
+        print(f"[DigitZMQServer] serial={self._sensor.get_serial()}  quality={self._jpeg_quality}")
+
+        self._running = True
+        stream_thread = threading.Thread(target=self._stream_loop, daemon=True)
+        stream_thread.start()
+
+        print("[DigitZMQServer] Serving — Ctrl-C to stop")
+        try:
+            self._control_loop()
+        except KeyboardInterrupt:
+            print("\n[DigitZMQServer] Shutting down...")
+        finally:
+            self._running = False
+            stream_thread.join(timeout=2.0)
+            self._sensor.disconnect()
+            self._pub.close(linger=0)
+            self._rep.close(linger=0)
+            self._ctx.term()
+            print("[DigitZMQServer] Done.")
+
+    # ── stream thread (owns self._pub) ────────────────────────────────────────
+
+    def _stream_loop(self) -> None:
+        while self._running:
+            try:
+                frame = self._sensor.get_frame()
+                if frame is None:
+                    continue
+                ok, buf = cv2.imencode(
+                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality]
+                )
+                if not ok:
+                    continue
+                self._seq += 1
+                self._pub.send_multipart([
+                    _TOPIC,
+                    struct.pack("!I", self._seq),
+                    buf.tobytes(),
+                ])
+            except zmq.ZMQError:
+                break
+            except Exception:
+                traceback.print_exc()
+
+    # ── control loop (owns self._rep, main thread) ────────────────────────────
+
+    def _control_loop(self) -> None:
+        poller = zmq.Poller()
+        poller.register(self._rep, zmq.POLLIN)
+        while self._running:
+            if not dict(poller.poll(timeout=200)):
+                continue
+            try:
+                msg = self._rep.recv_json()
+            except Exception:
+                continue
+            cmd = msg.get("cmd", "")
+            if cmd == "ping":
+                self._rep.send_json({"ok": True})
+            elif cmd == "get_serial":
+                self._rep.send_json({"serial": self._sensor.get_serial()})
+            elif cmd == "set_intensity":
+                try:
+                    self._sensor.set_intensity_rgb(msg["r"], msg["g"], msg["b"])
+                    self._rep.send_json({"ok": True})
+                except Exception as e:
+                    self._rep.send_json({"error": str(e)})
+            else:
+                self._rep.send_json({"error": f"unknown cmd: {cmd!r}"})
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="DIGIT tactile sensor ZMQ server")
+    p.add_argument("--serial", required=True, help="DIGIT serial number (e.g. D12345)")
+    p.add_argument("--host", default=_DEFAULT_HOST)
+    p.add_argument("--port", type=int, default=_DEFAULT_PORT,
+                   help=f"PUB port (default: {_DEFAULT_PORT}); REP uses port+1")
+    p.add_argument("--intensity-r", type=int, metavar="0-15")
+    p.add_argument("--intensity-g", type=int, metavar="0-15")
+    p.add_argument("--intensity-b", type=int, metavar="0-15")
+    p.add_argument("--jpeg-quality", type=int, default=_DEFAULT_JPEG_QUALITY, metavar="1-100")
+    return p
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
+    intensity_rgb = None
+    if any(v is not None for v in (args.intensity_r, args.intensity_g, args.intensity_b)):
+        r = args.intensity_r if args.intensity_r is not None else 15
+        g = args.intensity_g if args.intensity_g is not None else 15
+        b = args.intensity_b if args.intensity_b is not None else 15
+        intensity_rgb = (r, g, b)
+    server = DigitZMQServer(
+        serial=args.serial,
+        host=args.host,
+        pub_port=args.port,
+        intensity_rgb=intensity_rgb,
+        jpeg_quality=args.jpeg_quality,
+    )
+    server.start()
+
+
+if __name__ == "__main__":
+    main()

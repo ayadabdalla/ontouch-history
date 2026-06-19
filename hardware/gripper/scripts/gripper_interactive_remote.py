@@ -1,9 +1,9 @@
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 import sys
 import termios
 import tty
 
-robot = RPCClient("http://10.42.0.175:9000/RPC2")
+robot = FrankaRPCClient("http://10.42.0.175:9000/RPC2")
 
 def getch():
     """Get a single character from stdin without pressing Enter."""

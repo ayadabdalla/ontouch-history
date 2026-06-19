@@ -44,7 +44,7 @@ from touch.real.digit import DigitSensor
 from touch.virtual.mock.mock_digit import MockDigitSensor
 
 # Robot client
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 
 # Depth patch rendering
 from touch.virtual.model_based.vision2touch.depth_patch import DepthPatchRenderer
@@ -80,7 +80,7 @@ class staticGraspingEvaluationPipeline:
 
         # Devices
         self.orbbec_camera: Optional[OrbbecCamera] = None
-        self.robot: Optional[RPCClient] = None
+        self.robot: Optional[FrankaRPCClient] = None
         self.digit_sensors: Dict[str, DigitSensor] = {}
         self.mock_digits: List[MockDigitSensor] = []
 
@@ -212,7 +212,7 @@ class staticGraspingEvaluationPipeline:
 
     def _initialize_robot(self):
         """Initialize robot connection."""
-        self.robot = RPCClient(self.cfg.robot.url)
+        self.robot = FrankaRPCClient(self.cfg.robot.url)
         # Enable guiding mode for safety
         self.robot.call("set_guiding_mode", bool(True))
         print(f"   Connected to robot at {self.cfg.robot.url}")

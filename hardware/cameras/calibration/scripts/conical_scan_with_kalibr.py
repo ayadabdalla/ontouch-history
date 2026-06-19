@@ -9,7 +9,7 @@ import yaml
 from datetime import datetime
 
 # Import repo modules
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 from hardware.robot.robot import (
     ROBOT_IP,
     generate_step_orientation,
@@ -334,7 +334,7 @@ if __name__ == "__main__":
         logger.warning("Kalibr detector not initialized - unsupported target type or missing configuration")
 
     # Initialize RealSense camera
-    robot = RPCClient("http://172.29.4.15:8000/RPC2")
+    robot = FrankaRPCClient("http://172.29.4.15:8000/RPC2")
     camera = RealSenseRecorder()
     if not camera.initialize():
         logger.error("Failed to initialize RealSense camera. Exiting.")

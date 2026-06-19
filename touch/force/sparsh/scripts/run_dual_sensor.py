@@ -2,13 +2,9 @@
 """
 Run SparshForceController with two remote DIGIT sensors.
 
-Both RPC servers run inside container unruffled_hershel on host 172.29.5.22.
-Ports are forwarded from the host via socat:
-    socat TCP-LISTEN:9100,fork TCP:172.17.0.2:9100 &
-    socat TCP-LISTEN:9200,fork TCP:172.17.0.2:9200 &
-
-    sensor 0 → 172.29.5.22:9100
-    sensor 1 → 172.29.5.22:9200
+Both ZMQ servers run on host 172.29.5.22:
+    sensor 0 → pub 172.29.5.22:9100  rep 172.29.5.22:9101
+    sensor 1 → pub 172.29.5.22:9200  rep 172.29.5.22:9201
 
 Usage:
     python run_dual_sensor.py
@@ -19,11 +15,11 @@ Usage:
 import argparse
 from pathlib import Path
 
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 from touch.force.sparsh.digit_inputs import SparshInputBuilder
 from touch.force.sparsh.digit_force_estimation import SparshForceController
 from touch.force.sparsh.force_estimator import SparshForceEstimator
-from touch.real.digit_rpc_client import RemoteDigitSensor
+from touch.real.digit_zmq_client import RemoteDigitSensor
 
 CKPT_DIR = Path("/mnt/dataset_drive/ayad/models/sparsh/checkpoints")
 
@@ -80,7 +76,7 @@ def main():
     robot = None
     if not args.no_robot:
         print(f"\nConnecting to robot at {args.robot_url} ...")
-        robot = RPCClient(args.robot_url)
+        robot = FrankaRPCClient(args.robot_url)
         robot.call("set_guiding_mode", True)
         print("  Robot connected.")
 

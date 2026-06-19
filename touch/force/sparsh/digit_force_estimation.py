@@ -36,7 +36,7 @@ class SparshForceController:
         Args:
             force_model: Force field estimator.
             sensors: One SparshInputBuilder per tactile sensor.
-            robot: Optional RPCClient for gripper control.
+            robot: Optional FrankaRPCClient for gripper control.
             force_controller_parameters: PD gains and force targets. Keys:
                 kp_slow, kp_fast, kd, target_normal_max, target_shear_mean,
                 target_shear_max, delta_error_threshold,
@@ -447,7 +447,7 @@ def demo(
         sparsh_cfg:                  OmegaConf config with task_checkpoint,
                                      encoder_checkpoint, and optional encoder_type /
                                      ssl_model_size fields.
-        robot:                       RPCClient for gripper control (may be None).
+        robot:                       FrankaRPCClient for gripper control (may be None).
         sensors:                     List of connected TactileSensorInterface instances
                                      (DigitSensor or RemoteDigitSensor).
         force_controller_parameters: PD gains and force targets forwarded verbatim
@@ -484,16 +484,16 @@ def demo(
 def main():
     import argparse
     from pathlib import Path
-    from hardware.robot.rpc_client import RPCClient
+    from hardware.robot.franka_rpc_client import FrankaRPCClient
     from touch.real.digit import DigitSensor
-    from touch.real.digit_rpc_client import RemoteDigitSensor
+    from touch.real.digit_zmq_client import RemoteDigitSensor
 
     p = argparse.ArgumentParser(description="Sparsh force controller demo")
     p.add_argument(
         "--sensor-host",
         default=None,
         metavar="HOST",
-        help="IP of the machine running digit_rpc_server.py. "
+        help="IP of the machine running digit_zmq_server.py. "
              "Omit to use local USB-connected sensors.",
     )
     p.add_argument(
@@ -530,7 +530,7 @@ def main():
 
     sensors = [SparshInputBuilder(sensor=s) for s in digit_sensors]
 
-    robot = RPCClient("http://172.29.4.15:8079/RPC2")
+    robot = FrankaRPCClient("http://172.29.4.15:8079/RPC2")
     robot.call("set_guiding_mode", True)
 
     force_controller_parameters = {

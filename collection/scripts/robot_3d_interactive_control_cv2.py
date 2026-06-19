@@ -26,7 +26,7 @@ from perception.feature_matching.roma_utils import (
     roma_show_window,
 )
 from perception.feature_matching.cotracker_session import CoTrackerSession
-from hardware.robot.rpc_client import RPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient
 from hardware.cameras.realsense import RealSenseCamera
 from hardware.cameras.orbbec import OrbbecCamera
 from perception.threed.rgbd_object_pose_estimator import RGBDObjectPoseEstimator
@@ -39,7 +39,7 @@ from perception.segmentation.sam2 import SAM2Segmentator
 # device libraries
 from touch.base import TactileSensorInterface
 from touch.real.digit import DigitSensor
-from touch.real.digit_rpc_client import RemoteDigitSensor
+from touch.real.digit_zmq_client import RemoteDigitSensor
 
 import logging
 logger = logging.getLogger(__name__)
@@ -141,7 +141,7 @@ class RobotInteractiveController:
         self.roma_viz: Optional[np.ndarray] = None
 
         # Devices
-        self.robot: Optional[RPCClient] = None
+        self.robot: Optional[FrankaRPCClient] = None
         self.digit_sensors: Dict[str, TactileSensorInterface] = {}
         self.realsense_cameras: Dict[str, RealSenseCamera] = {}
         self.orbbec_camera: Optional[OrbbecCamera] = None
@@ -240,7 +240,7 @@ class RobotInteractiveController:
         try:
             # Initialize robot connection
             print("Connecting to robot...")
-            self.robot = RPCClient(self.robot_url)
+            self.robot = FrankaRPCClient(self.robot_url)
 
             # Initialize cameras
             self._load_camera_extrinsics()

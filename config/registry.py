@@ -83,7 +83,7 @@ def _populate() -> None:
     _try_register("camera.realsense", lambda: __import__("hardware.cameras.realsense", fromlist=["RealSenseCamera"]).RealSenseCamera)
     # tactile sensors
     _try_register("sensor.digit",        lambda: __import__("touch.real.digit", fromlist=["DigitSensor"]).DigitSensor)
-    _try_register("sensor.digit.remote", lambda: __import__("touch.real.digit_rpc_client", fromlist=["RemoteDigitSensor"]).RemoteDigitSensor)
+    _try_register("sensor.digit.remote", lambda: __import__("touch.real.digit_zmq_client", fromlist=["RemoteDigitSensor"]).RemoteDigitSensor)
     # segmentation
     _try_register("seg.sam2",  lambda: __import__("perception.segmentation.sam2", fromlist=["SAM2Segmentator"]).SAM2Segmentator)
     _try_register("seg.sam3",  lambda: __import__("perception.segmentation.sam3", fromlist=["SAM3Segmentator"]).SAM3Segmentator)
