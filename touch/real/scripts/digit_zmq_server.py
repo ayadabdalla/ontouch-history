@@ -6,8 +6,8 @@ Runs on the machine physically connected to the DIGIT sensor. Publishes
 JPEG frames over a ZMQ PUB socket and handles control requests over a ZMQ
 REP socket. Replaces the XML-RPC server.
 
-Frame message (multipart on PUB):
-    [b"digit", struct.pack("!I", seq), jpeg_bytes]
+Frame message (single frame on PUB):
+    b"digit" + struct.pack("!I", seq) + jpeg_bytes
 
 Control protocol (REP, JSON):
     {"cmd": "ping"}                         → {"ok": true}
@@ -50,17 +50,18 @@ class DigitZMQServer:
                  jpeg_quality: int = _DEFAULT_JPEG_QUALITY) -> None:
         self._sensor = DigitSensor(serial=serial, intensity_rgb=intensity_rgb)
         self._jpeg_quality = jpeg_quality
+        self._host = host
+        self._pub_port = pub_port
         self._rep_port = pub_port + 1
 
         self._ctx = zmq.Context()
 
-        self._pub = self._ctx.socket(zmq.PUB)
-        self._pub.setsockopt(zmq.SNDHWM, 2)  # never buffer stale frames
-        self._pub.bind(f"tcp://{host}:{pub_port}")
-
+        # REP socket lives in the main thread (control loop)
         self._rep = self._ctx.socket(zmq.REP)
         self._rep.bind(f"tcp://{host}:{self._rep_port}")
 
+        # PUB socket is created inside _stream_loop — ZMQ sockets must only
+        # be used from the thread that created them
         self._running = False
         self._seq = 0
 
@@ -83,32 +84,38 @@ class DigitZMQServer:
             self._running = False
             stream_thread.join(timeout=2.0)
             self._sensor.disconnect()
-            self._pub.close(linger=0)
             self._rep.close(linger=0)
             self._ctx.term()
             print("[DigitZMQServer] Done.")
 
-    # ── stream thread (owns self._pub) ────────────────────────────────────────
+    # ── stream thread ─────────────────────────────────────────────────────────
 
     def _stream_loop(self) -> None:
-        while self._running:
-            try:
-                frame = self._sensor.get_frame()
-                if frame is None:
-                    continue
-                ok, buf = cv2.imencode(
-                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality]
-                )
-                if not ok:
-                    continue
-                self._seq += 1
-                # single frame: topic(5) + seq_u32_BE(4) + jpeg — CONFLATE=1
-                # on the SUB side requires single-frame messages
-                self._pub.send(_TOPIC + struct.pack("!I", self._seq) + buf.tobytes())
-            except zmq.ZMQError:
-                break
-            except Exception:
-                traceback.print_exc()
+        # Create and own the PUB socket here — ZMQ sockets belong to the
+        # thread that created them; crossing threads silently breaks sending.
+        pub = self._ctx.socket(zmq.PUB)
+        pub.setsockopt(zmq.SNDHWM, 2)  # never buffer stale frames
+        pub.bind(f"tcp://{self._host}:{self._pub_port}")
+        try:
+            while self._running:
+                try:
+                    frame = self._sensor.get_frame()
+                    if frame is None:
+                        continue
+                    ok, buf = cv2.imencode(
+                        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality]
+                    )
+                    if not ok:
+                        continue
+                    self._seq += 1
+                    # single frame: topic(5) + seq_u32_BE(4) + jpeg
+                    pub.send(_TOPIC + struct.pack("!I", self._seq) + buf.tobytes())
+                except zmq.ZMQError:
+                    break
+                except Exception:
+                    traceback.print_exc()
+        finally:
+            pub.close(linger=0)
 
     # ── control loop (owns self._rep, main thread) ────────────────────────────
 
