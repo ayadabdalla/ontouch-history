@@ -113,17 +113,36 @@ class RemoteDigitSensor(TactileSensorInterface):
 
     def _sub_loop(self) -> None:
         sub = self._ctx.socket(zmq.SUB)
-        sub.setsockopt(zmq.CONFLATE, 1)  # keep only the freshest frame; never backlog
+        sub.setsockopt(zmq.CONFLATE, 1)
+        # Cap kernel TCP receive buffer: prevents the kernel from absorbing a large
+        # backlog of frames that CONFLATE can't reach. Without this, on a slow link
+        # the kernel buffer alone can hold minutes of frames.
+        sub.setsockopt(zmq.RCVBUF, 131072)  # 128 KB ≈ 2-3 JPEG frames
         sub.setsockopt_string(zmq.SUBSCRIBE, "digit")
         sub.connect(f"tcp://{self._host}:{self._pub_port}")
+        # Wait for the connection + subscription handshake, then drain any frames
+        # that arrived during that window so we start from a live frame.
+        time.sleep(0.1)
+        while sub.poll(timeout=0):
+            try:
+                sub.recv(zmq.NOBLOCK)
+            except zmq.ZMQError:
+                break
         try:
             while self._running:
                 if not sub.poll(timeout=200):
                     continue
-                try:
-                    msg = sub.recv()  # single frame: topic(5) + seq(4) + jpeg
-                except zmq.ZMQError:
-                    break
+                # Drain all immediately-available messages and keep only the last.
+                # CONFLATE=1 caps the ZMQ queue to 1, but this explicit drain also
+                # handles any residual kernel-buffer backlog that bypasses CONFLATE.
+                msg = None
+                while True:
+                    try:
+                        msg = sub.recv(zmq.NOBLOCK)
+                    except zmq.ZMQError:
+                        break
+                if msg is None:
+                    continue
                 seq = struct.unpack("!I", msg[5:9])[0]
                 buf = np.frombuffer(msg[9:], dtype=np.uint8)
                 frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
