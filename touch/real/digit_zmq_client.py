@@ -121,11 +121,11 @@ class RemoteDigitSensor(TactileSensorInterface):
                 if not sub.poll(timeout=200):
                     continue
                 try:
-                    _, seq_bytes, jpeg_bytes = sub.recv_multipart()
+                    msg = sub.recv()  # single frame: topic(5) + seq(4) + jpeg
                 except zmq.ZMQError:
                     break
-                seq = struct.unpack("!I", seq_bytes)[0]
-                buf = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+                seq = struct.unpack("!I", msg[5:9])[0]
+                buf = np.frombuffer(msg[9:], dtype=np.uint8)
                 frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
                 if frame is not None:
                     with self._lock:

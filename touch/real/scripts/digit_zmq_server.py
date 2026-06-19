@@ -102,11 +102,9 @@ class DigitZMQServer:
                 if not ok:
                     continue
                 self._seq += 1
-                self._pub.send_multipart([
-                    _TOPIC,
-                    struct.pack("!I", self._seq),
-                    buf.tobytes(),
-                ])
+                # single frame: topic(5) + seq_u32_BE(4) + jpeg — CONFLATE=1
+                # on the SUB side requires single-frame messages
+                self._pub.send(_TOPIC + struct.pack("!I", self._seq) + buf.tobytes())
             except zmq.ZMQError:
                 break
             except Exception:
