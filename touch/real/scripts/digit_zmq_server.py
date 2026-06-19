@@ -95,7 +95,7 @@ class DigitZMQServer:
         # thread that created them; crossing threads silently breaks sending.
         pub = self._ctx.socket(zmq.PUB)
         pub.setsockopt(zmq.SNDHWM, 2)  # never buffer stale frames
-        pub.setsockopt(zmq.SNDBUF, 131072)  # 128 KB kernel send buffer; pairs with client RCVBUF
+        pub.setsockopt(zmq.SNDBUF, 32768)  # 32 KB → ~64 KB effective; pairs with client RCVBUF
         pub.bind(f"tcp://{self._host}:{self._pub_port}")
         try:
             while self._running:

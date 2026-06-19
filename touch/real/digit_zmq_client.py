@@ -117,7 +117,7 @@ class RemoteDigitSensor(TactileSensorInterface):
         # Cap kernel TCP receive buffer: prevents the kernel from absorbing a large
         # backlog of frames that CONFLATE can't reach. Without this, on a slow link
         # the kernel buffer alone can hold minutes of frames.
-        sub.setsockopt(zmq.RCVBUF, 131072)  # 128 KB ≈ 2-3 JPEG frames
+        sub.setsockopt(zmq.RCVBUF, 32768)  # 32 KB → ~64 KB effective (kernel doubles it) ≈ 2 JPEG frames
         sub.setsockopt_string(zmq.SUBSCRIBE, "digit")
         sub.connect(f"tcp://{self._host}:{self._pub_port}")
         # Wait for the connection + subscription handshake, then drain any frames
