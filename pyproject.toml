@@ -11,12 +11,9 @@ readme = "README.md"
 license = { text = "MIT" }  # Or your license
 dependencies = []
 
-[tool.setuptools]
-include-package-data = true
-
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["*"]
+include = ["core*", "touch*", "hardware*", "perception*", "pipeline*", "collection*", "config*", "evaluation*", "visualization*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -95,6 +95,24 @@ A CPU-only `Dockerfile.ontouch.cpu` exists but is not wired to the devcontainer,
 
 ---
 
+## Troubleshooting
+
+### CPU container — GUI windows not opening (X forwarding)
+
+Run `xhost +local:docker` on the host to allow the container to connect to the X server.
+
+### Exposing the DIGIT RPC server from a Docker container to the host
+
+If `digit_rpc_server.py` is running inside a container, forward the port to the host with `socat` (run on the host):
+
+```bash
+socat TCP-LISTEN:9100,fork TCP:172.17.0.2:9100 &
+```
+
+`172.17.0.2` is the default container IP on the Docker bridge — check with `docker inspect <container_name>` if it differs.
+
+---
+
 ## Key Interfaces
 
 ### Tactile Sensor — `touch/base.py`

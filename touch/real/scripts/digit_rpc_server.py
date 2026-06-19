@@ -12,6 +12,8 @@ Usage:
 """
 
 import argparse
+import functools
+import http.server as _http_server
 import signal
 import socket
 import socketserver
@@ -188,6 +190,68 @@ class _DigitRPCHandler:
                 traceback.print_exc()
 
 
+class _MJPEGHandler(_http_server.BaseHTTPRequestHandler):
+    """Pushes MJPEG (multipart/x-mixed-replace) from the DIGIT capture loop.
+
+    Each connection runs in its own thread (ThreadingHTTPServer). The handler
+    waits on the shared Condition so it fires exactly once per new frame and
+    naturally skips intermediate frames when the client is slow — always the
+    freshest frame, never a backlog.
+    """
+
+    def __init__(self, digit_handler: "_DigitRPCHandler", request, client_address, server):
+        self._dh = digit_handler
+        super().__init__(request, client_address, server)
+
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        last_seq = -1
+        dh = self._dh
+        while True:
+            with dh._cond:
+                dh._cond.wait_for(lambda: dh._seq > last_seq, timeout=1.0)
+                seq = dh._seq
+                jpeg = dh._latest_jpeg  # grab reference under lock; bytes is immutable
+            if jpeg is None or seq == last_seq:
+                continue
+            last_seq = seq
+            try:
+                chunk = (
+                    b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                    + str(len(jpeg)).encode()
+                    + b"\r\n\r\n"
+                    + jpeg
+                    + b"\r\n"
+                )
+                self.wfile.write(chunk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                break
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+class _MJPEGServer:
+    """Thin wrapper around ThreadingHTTPServer for the MJPEG stream."""
+
+    def __init__(self, digit_handler: "_DigitRPCHandler", host: str, port: int) -> None:
+        handler_cls = functools.partial(_MJPEGHandler, digit_handler)
+        self._server = _http_server.ThreadingHTTPServer((host, port), handler_cls)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, name="mjpeg-server", daemon=True
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+
+
 class _ThreadingXMLRPCServer(socketserver.ThreadingMixIn, xmlrpc.server.SimpleXMLRPCServer):
     """One thread per connection so a slow request can't block the others, and
     so the streaming loop and client polling never serialize behind each other.
@@ -217,7 +281,8 @@ class DigitRPCServer:
         protocol_version = "HTTP/1.1"
 
     def __init__(self, serial: str, host: str = _DEFAULT_HOST, port: int = _DEFAULT_PORT,
-                 intensity_rgb=None, jpeg_quality: int = _DEFAULT_JPEG_QUALITY) -> None:
+                 intensity_rgb=None, jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+                 mjpeg_port: Optional[int] = None) -> None:
         self._handler = _DigitRPCHandler(serial=serial, intensity_rgb=intensity_rgb, jpeg_quality=jpeg_quality)
         self._server = _ThreadingXMLRPCServer(
             (host, port),
@@ -230,7 +295,13 @@ class DigitRPCServer:
         for method in ("connect", "ping", "get_serial", "get_frame", "get_frame_jpeg", "get_frame_jpeg_after", "get_frame_meta", "get_seq", "set_intensity_rgb"):
             self._server.register_function(getattr(self._handler, method), method)
 
+        self._mjpeg: Optional[_MJPEGServer] = None
+        if mjpeg_port is not None:
+            self._mjpeg = _MJPEGServer(self._handler, host, mjpeg_port)
+
         print(f"[DigitRPCServer] Initialized for serial={serial} on {host}:{port}")
+        if self._mjpeg:
+            print(f"[DigitRPCServer] MJPEG stream: http://{host if host != '0.0.0.0' else '<host>'}:{mjpeg_port}/")
 
         result = self._handler.connect()
         if "error" in result:
@@ -239,12 +310,16 @@ class DigitRPCServer:
             print(f"[DigitRPCServer] Sensor connected and streaming.")
 
     def start(self) -> None:
+        if self._mjpeg:
+            self._mjpeg.start()
         print("[DigitRPCServer] Serving... (Ctrl-C to stop)")
         try:
             self._server.serve_forever()
         except KeyboardInterrupt:
             print("\n[DigitRPCServer] Shutting down...")
         finally:
+            if self._mjpeg:
+                self._mjpeg.stop()
             self._handler.disconnect()
             self._server.server_close()
             print("[DigitRPCServer] Done.")
@@ -260,6 +335,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--intensity-b", type=int, metavar="0-15", help="Blue LED intensity (0–15)")
     p.add_argument("--jpeg-quality", type=int, default=_DEFAULT_JPEG_QUALITY, metavar="1-100",
                    help=f"Server-side JPEG quality for streamed frames (default: {_DEFAULT_JPEG_QUALITY})")
+    p.add_argument("--mjpeg-port", type=int, default=None, metavar="PORT",
+                   help="Also serve a raw MJPEG stream on this port (e.g. 9101). "
+                        "Viewers can use cv2.VideoCapture to get full-rate frames with "
+                        "no XML/base64 overhead.")
     return p
 
 
@@ -272,7 +351,8 @@ def main() -> None:
         b = args.intensity_b if args.intensity_b is not None else 15
         intensity_rgb = (r, g, b)
     server = DigitRPCServer(serial=args.serial, host=args.host, port=args.port,
-                            intensity_rgb=intensity_rgb, jpeg_quality=args.jpeg_quality)
+                            intensity_rgb=intensity_rgb, jpeg_quality=args.jpeg_quality,
+                            mjpeg_port=args.mjpeg_port)
 
     def _shutdown(sig, frame):
         print(f"\n[DigitRPCServer] Signal {sig} received, shutting down...")

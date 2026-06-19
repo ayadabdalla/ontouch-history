@@ -25,6 +25,7 @@ import argparse
 import os
 import sys
 import time
+import xmlrpc.client
 
 import cv2
 import numpy as np
@@ -70,30 +71,40 @@ def _atomic_save(path: str, img: np.ndarray) -> None:
 
 
 class _Meter:
-    """Tracks delivered FPS (distinct frames/s) and frame-to-frame Δ on contact."""
+    """Tracks delivered FPS (distinct frames/s) and frame-to-frame Δ on contact.
+
+    FPS is an EMA of inter-frame intervals rather than a fixed-window count, so it
+    reflects the true rate within a frame or two instead of reading 0 until the
+    first window elapses. It decays to 0 only when frames genuinely stop, making
+    a sustained 0 a reliable sign of a real stall — not just meter warmup.
+    """
+
+    _STALL_SEC = 0.5  # no new frame for this long ⇒ report 0 (actually stalled)
 
     def __init__(self) -> None:
         self._last_seq = None
         self._prev: "np.ndarray | None" = None
-        self._count = 0
-        self._t0 = time.monotonic()
+        self._last_t: "float | None" = None
         self.fps = 0.0
         self.delta = 0.0
 
     def update(self, frame: np.ndarray, seq: int) -> None:
+        now = time.monotonic()
         if seq != self._last_seq:  # a genuinely new frame, not a re-read of the cache
+            if self._last_t is not None:
+                dt = now - self._last_t
+                if dt > 0:
+                    inst = 1.0 / dt
+                    self.fps = inst if self.fps == 0.0 else 0.8 * self.fps + 0.2 * inst
+            self._last_t = now
             self._last_seq = seq
-            self._count += 1
             if self._prev is not None:
                 self.delta = float(
                     np.abs(frame.astype(np.int16) - self._prev.astype(np.int16)).mean()
                 )
             self._prev = frame
-        dt = time.monotonic() - self._t0
-        if dt >= 0.5:
-            self.fps = self._count / dt
-            self._count = 0
-            self._t0 = time.monotonic()
+        elif self._last_t is not None and now - self._last_t > self._STALL_SEC:
+            self.fps = 0.0  # frames actually stopped arriving
 
 
 def _run_gui(sensor, meter, thresh, seconds, save_path) -> None:
@@ -144,6 +155,62 @@ def _run_console(sensor, meter, thresh, seconds, save_path) -> None:
     print()
 
 
+def _run_gui_mjpeg(cap: cv2.VideoCapture, meter: _Meter, thresh: float,
+                   seconds, save_path) -> None:
+    """Display loop using a direct MJPEG stream — no XML/base64 overhead."""
+    win = "DIGIT"
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    t_start = last_save = time.monotonic()
+    seq = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        seq += 1
+        meter.update(frame, seq)
+        disp = _annotate(frame, meter.fps, meter.delta, meter.delta > thresh)
+        cv2.imshow(win, disp)
+        if save_path and time.monotonic() - last_save >= 0.2:
+            _atomic_save(save_path, disp)
+            last_save = time.monotonic()
+        key = cv2.waitKey(1) & 0xFF
+        if key in (27, ord("q")):
+            break
+        if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+            break
+        if seconds is not None and time.monotonic() - t_start >= seconds:
+            break
+    cv2.destroyAllWindows()
+
+
+def _run_console_mjpeg(cap: cv2.VideoCapture, meter: _Meter, thresh: float,
+                       seconds, save_path) -> None:
+    t_start = time.monotonic()
+    last_print = last_save = 0.0
+    seq = 0
+    try:
+        while True:
+            ret, frame = cap.read()
+            if ret:
+                seq += 1
+                meter.update(frame, seq)
+            now = time.monotonic()
+            if save_path and ret and now - last_save >= 0.2:
+                _atomic_save(save_path, _annotate(frame, meter.fps, meter.delta,
+                                                  meter.delta > thresh))
+                last_save = now
+            if now - last_print >= 0.5:
+                tag = "TOUCH" if meter.delta > thresh else "     "
+                sys.stdout.write(f"\r  {meter.fps:5.1f} fps   d={meter.delta:6.2f}   {tag}   ")
+                sys.stdout.flush()
+                last_print = now
+            if seconds is not None and now - t_start >= seconds:
+                break
+    except KeyboardInterrupt:
+        pass
+    print()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="DIGIT RPC live viewer / liveness probe")
     p.add_argument("--host", default=_DEFAULT_HOST)
@@ -157,7 +224,42 @@ def main() -> None:
                    help="mean |Δ| above which contact is flagged (default: 2.0)")
     p.add_argument("--seconds", type=float, default=None,
                    help="run for N seconds then exit (default: until quit)")
+    p.add_argument("--mjpeg-port", type=int, default=None, metavar="PORT",
+                   help="Connect to MJPEG stream on this port instead of XML-RPC frames "
+                        "(server must be started with --mjpeg-port). Much faster: no "
+                        "XML/base64 overhead, OpenCV decodes JPEG natively in C++.")
     args = p.parse_args()
+
+    if args.mjpeg_port is not None:
+        url = f"http://{args.host}:{args.mjpeg_port}/"
+        cap = cv2.VideoCapture(url)
+        if not cap.isOpened():
+            sys.exit(f"Cannot open MJPEG stream at {url} — "
+                     "check that the server was started with --mjpeg-port.")
+        serial = "unknown"
+        try:
+            proxy = xmlrpc.client.ServerProxy(f"http://{args.host}:{args.port}/RPC2")
+            serial = proxy.get_serial()
+        except Exception:
+            pass
+        print(f"Connected to DIGIT {serial} — MJPEG at {url}")
+        if args.save:
+            print(f"Writing live frame to {args.save} — open it in VS Code to watch.")
+        meter = _Meter()
+        try:
+            if not args.no_gui and _gui_available():
+                print("Display detected — showing window. Press ESC or q to quit.")
+                _run_gui_mjpeg(cap, meter, args.touch_thresh, args.seconds, args.save)
+            else:
+                why = "forced --no-gui" if args.no_gui else "no display detected"
+                print(f"Running headless ({why}) — console readout. Ctrl-C to quit.")
+                if not args.save:
+                    print("Tip: add --save /tmp/digit_live.png to see the image in VS Code.")
+                print("Press/release the sensor: 'd' should rise and TOUCH should flag.")
+                _run_console_mjpeg(cap, meter, args.touch_thresh, args.seconds, args.save)
+        finally:
+            cap.release()
+        return
 
     sensor = RemoteDigitSensor(host=args.host, port=args.port, jpeg_quality=args.quality)
     sensor.connect()
