@@ -64,7 +64,8 @@ class RemoteDigitSensor(TactileSensorInterface):
         # Frame cache written by SUB thread, read by get_frame()
         self._cached_frame: Optional[np.ndarray] = None
         self._cached_seq: int = -1
-        self._cached_ts: float = 0.0   # server wall-clock time of this frame
+        self._cached_ts: float = 0.0        # server wall-clock time (for cross-machine age)
+        self._cached_recv_t: float = 0.0    # client monotonic time when frame was stored
         self._frame_lock = threading.Lock()
 
         self._running = False
@@ -137,14 +138,17 @@ class RemoteDigitSensor(TactileSensorInterface):
         race where the SUB thread updates the cache between the two reads.
         age_ms is the wall-clock age of the frame; requires NTP-synced clocks
         for cross-machine accuracy, but is always valid on a single host.
+        Negative values indicate the server clock is slightly ahead (clock drift);
+        clamp to 0 for display purposes.
         """
         with self._frame_lock:
             if self._cached_frame is None:
                 raise RuntimeError("No frame available — call connect() first")
             frame = self._cached_frame.copy()
             seq = self._cached_seq
-            age_ms = (time.time() - self._cached_ts) * 1000.0
-        return frame, seq, age_ms
+            server_age_ms = max(0.0, (time.time() - self._cached_ts) * 1000.0)
+            cache_age_ms = (time.monotonic() - self._cached_recv_t) * 1000.0
+        return frame, seq, server_age_ms, cache_age_ms
 
     def get_serial(self) -> str:
         return self._serial or ""
@@ -156,14 +160,15 @@ class RemoteDigitSensor(TactileSensorInterface):
 
     @property
     def frame_age_ms(self) -> float:
-        """Wall-clock age of the cached frame in milliseconds."""
-        return (time.time() - self._cached_ts) * 1000.0
+        """Wall-clock age of the cached frame in milliseconds (clamped to 0)."""
+        return max(0.0, (time.time() - self._cached_ts) * 1000.0)
 
     # ── background SUB thread ─────────────────────────────────────────────────
 
     def _sub_loop(self) -> None:
         sub = self._ctx.socket(zmq.SUB)
         sub.setsockopt(zmq.RCVHWM, 2)       # small ZMQ queue — we drain manually
+        sub.setsockopt(zmq.RCVBUF, 65536)   # cap OS TCP recv buffer (~2 frames) to prevent cross-machine backlog
         sub.setsockopt(zmq.RCVTIMEO, 200)   # unblock every 200 ms to check _running
         sub.setsockopt(zmq.SUBSCRIBE, _TOPIC)
         sub.connect(f"tcp://{self._host}:{self._pub_port}")
@@ -190,10 +195,12 @@ class RemoteDigitSensor(TactileSensorInterface):
                 frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
                 if frame is None:
                     continue
+                recv_t = time.monotonic()
                 with self._frame_lock:
                     self._cached_frame = frame
                     self._cached_seq = seq
                     self._cached_ts = server_ts
+                    self._cached_recv_t = recv_t
         finally:
             sub.close(linger=0)
 

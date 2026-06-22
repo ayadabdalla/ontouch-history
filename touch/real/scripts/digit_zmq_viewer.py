@@ -41,11 +41,13 @@ def _gui_available() -> bool:
 
 
 def _annotate(frame: np.ndarray, fps: float, delta: float, touch: bool,
-              age_ms: float = 0.0) -> np.ndarray:
+              server_age_ms: float = 0.0, cache_age_ms: float = 0.0) -> np.ndarray:
     disp = frame.copy()
-    label = f"{fps:4.0f} fps  d={delta:5.2f}  age={age_ms:.0f}ms" + ("  TOUCH" if touch else "")
-    cv2.putText(disp, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                (0, 0, 255) if touch else (0, 255, 0), 2, cv2.LINE_AA)
+    color = (0, 0, 255) if touch else (0, 255, 0)
+    line1 = f"{fps:4.0f} fps  d={delta:5.2f}" + ("  TOUCH" if touch else "")
+    line2 = f"server_age={server_age_ms:.0f}ms  cache={cache_age_ms:.0f}ms"
+    cv2.putText(disp, line1, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+    cv2.putText(disp, line2, (8, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
     return disp
 
 
@@ -97,9 +99,10 @@ def _run_gui(sensor: RemoteDigitSensor, meter: _Meter,
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     t_start = last_save = time.monotonic()
     while True:
-        frame, seq, age_ms = sensor.get_frame_with_seq()
+        frame, seq, server_age_ms, cache_age_ms = sensor.get_frame_with_seq()
         meter.update(frame, seq)
-        disp = _annotate(frame, meter.fps, meter.delta, meter.delta > thresh, age_ms)
+        disp = _annotate(frame, meter.fps, meter.delta, meter.delta > thresh,
+                         server_age_ms, cache_age_ms)
         cv2.imshow(win, disp)
         if save_path and time.monotonic() - last_save >= 0.2:
             _atomic_save(save_path, disp)
@@ -118,19 +121,23 @@ def _run_console(sensor: RemoteDigitSensor, meter: _Meter,
                  thresh: float, seconds, save_path) -> None:
     t_start = time.monotonic()
     last_print = last_save = 0.0
+    server_age_ms = cache_age_ms = 0.0
     try:
         while True:
-            frame = sensor.get_frame()
-            if frame is not None:
-                meter.update(frame, sensor.frame_seq)
+            frame, seq, server_age_ms, cache_age_ms = sensor.get_frame_with_seq()
+            meter.update(frame, seq)
             now = time.monotonic()
-            if save_path and frame is not None and now - last_save >= 0.2:
+            if save_path and now - last_save >= 0.2:
                 _atomic_save(save_path, _annotate(frame, meter.fps, meter.delta,
-                                                  meter.delta > thresh))
+                                                  meter.delta > thresh,
+                                                  server_age_ms, cache_age_ms))
                 last_save = now
             if now - last_print >= 0.5:
                 tag = "TOUCH" if meter.delta > thresh else "     "
-                sys.stdout.write(f"\r  {meter.fps:5.1f} fps   d={meter.delta:6.2f}   {tag}   ")
+                sys.stdout.write(
+                    f"\r  {meter.fps:5.1f} fps   d={meter.delta:6.2f}"
+                    f"   srv={server_age_ms:6.0f}ms  cache={cache_age_ms:5.1f}ms   {tag}   "
+                )
                 sys.stdout.flush()
                 last_print = now
             if seconds is not None and now - t_start >= seconds:
