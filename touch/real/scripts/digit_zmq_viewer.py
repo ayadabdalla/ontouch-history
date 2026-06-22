@@ -171,10 +171,12 @@ def _save_record(record_dir: str, record_buf: deque) -> None:
     if not record_buf:
         print("No frames to save.")
         return
-    os.makedirs(record_dir, exist_ok=True)
+    import datetime
+    run_dir = os.path.join(record_dir, datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(run_dir)
     for i, frame in enumerate(record_buf):
-        cv2.imwrite(os.path.join(record_dir, f"{i:06d}.jpg"), frame)
-    print(f"Saved {len(record_buf)} frames to {record_dir}/")
+        cv2.imwrite(os.path.join(run_dir, f"{i:06d}.jpg"), frame)
+    print(f"Saved {len(record_buf)} frames to {run_dir}/")
 
 
 def main() -> None:
