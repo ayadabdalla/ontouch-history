@@ -24,6 +24,7 @@ Usage:
 import argparse
 import struct
 import threading
+import time
 import traceback
 
 import cv2
@@ -35,6 +36,8 @@ _DEFAULT_HOST = "0.0.0.0"
 _DEFAULT_PORT = 9100
 _DEFAULT_JPEG_QUALITY = 85
 _TOPIC = b"digit"
+# wire format: _TOPIC (5 B) + struct.pack("!Id", seq, wall_time) (12 B) + jpeg
+_HDR_FMT = "!Id"
 
 
 class DigitZMQServer:
@@ -109,7 +112,7 @@ class DigitZMQServer:
                         continue
                     jpeg_bytes = buf.tobytes()
                     self._seq += 1
-                    pub.send(_TOPIC + struct.pack("!I", self._seq) + jpeg_bytes)
+                    pub.send(_TOPIC + struct.pack(_HDR_FMT, self._seq, time.time()) + jpeg_bytes)
                 except zmq.ZMQError:
                     break
                 except Exception:

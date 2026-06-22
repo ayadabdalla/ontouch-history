@@ -40,9 +40,10 @@ def _gui_available() -> bool:
         return False
 
 
-def _annotate(frame: np.ndarray, fps: float, delta: float, touch: bool) -> np.ndarray:
+def _annotate(frame: np.ndarray, fps: float, delta: float, touch: bool,
+              age_ms: float = 0.0) -> np.ndarray:
     disp = frame.copy()
-    label = f"{fps:4.0f} fps  d={delta:5.2f}" + ("  TOUCH" if touch else "")
+    label = f"{fps:4.0f} fps  d={delta:5.2f}  age={age_ms:.0f}ms" + ("  TOUCH" if touch else "")
     cv2.putText(disp, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                 (0, 0, 255) if touch else (0, 255, 0), 2, cv2.LINE_AA)
     return disp
@@ -96,14 +97,13 @@ def _run_gui(sensor: RemoteDigitSensor, meter: _Meter,
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     t_start = last_save = time.monotonic()
     while True:
-        frame = sensor.get_frame()
-        if frame is not None:
-            meter.update(frame, sensor.frame_seq)
-            disp = _annotate(frame, meter.fps, meter.delta, meter.delta > thresh)
-            cv2.imshow(win, disp)
-            if save_path and time.monotonic() - last_save >= 0.2:
-                _atomic_save(save_path, disp)
-                last_save = time.monotonic()
+        frame, seq, age_ms = sensor.get_frame_with_seq()
+        meter.update(frame, seq)
+        disp = _annotate(frame, meter.fps, meter.delta, meter.delta > thresh, age_ms)
+        cv2.imshow(win, disp)
+        if save_path and time.monotonic() - last_save >= 0.2:
+            _atomic_save(save_path, disp)
+            last_save = time.monotonic()
         key = cv2.waitKey(1) & 0xFF
         if key in (27, ord("q")):
             break

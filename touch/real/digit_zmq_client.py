@@ -15,6 +15,10 @@ from touch.preprocessing.base import PreprocessingInterface
 _DEFAULT_PORT = 9100
 _TOPIC = b"digit"
 _TOPIC_LEN = len(_TOPIC)
+# wire: _TOPIC (5 B) + struct.pack("!Id", seq, wall_time) (12 B) + jpeg
+_HDR_FMT = "!Id"
+_HDR_SIZE = struct.calcsize(_HDR_FMT)   # 12
+_MSG_MIN  = _TOPIC_LEN + _HDR_SIZE      # 17
 
 
 class RemoteDigitSensor(TactileSensorInterface):
@@ -60,6 +64,7 @@ class RemoteDigitSensor(TactileSensorInterface):
         # Frame cache written by SUB thread, read by get_frame()
         self._cached_frame: Optional[np.ndarray] = None
         self._cached_seq: int = -1
+        self._cached_ts: float = 0.0   # server wall-clock time of this frame
         self._frame_lock = threading.Lock()
 
         self._running = False
@@ -125,6 +130,22 @@ class RemoteDigitSensor(TactileSensorInterface):
                 raise RuntimeError("No frame available — call connect() first")
             return self._cached_frame.copy()
 
+    def get_frame_with_seq(self) -> tuple:
+        """Atomically return (frame_copy, seq, age_ms).
+
+        Prefer this over separate get_frame() + frame_seq calls to avoid the
+        race where the SUB thread updates the cache between the two reads.
+        age_ms is the wall-clock age of the frame; requires NTP-synced clocks
+        for cross-machine accuracy, but is always valid on a single host.
+        """
+        with self._frame_lock:
+            if self._cached_frame is None:
+                raise RuntimeError("No frame available — call connect() first")
+            frame = self._cached_frame.copy()
+            seq = self._cached_seq
+            age_ms = (time.time() - self._cached_ts) * 1000.0
+        return frame, seq, age_ms
+
     def get_serial(self) -> str:
         return self._serial or ""
 
@@ -132,6 +153,11 @@ class RemoteDigitSensor(TactileSensorInterface):
     def frame_seq(self) -> int:
         """Sequence number of the most recently received frame (-1 before first)."""
         return self._cached_seq
+
+    @property
+    def frame_age_ms(self) -> float:
+        """Wall-clock age of the cached frame in milliseconds."""
+        return (time.time() - self._cached_ts) * 1000.0
 
     # ── background SUB thread ─────────────────────────────────────────────────
 
@@ -156,17 +182,18 @@ class RemoteDigitSensor(TactileSensorInterface):
                     except zmq.error.Again:
                         break
 
-                # wire format: b"digit" (5 bytes) + seq uint32 BE (4 bytes) + jpeg
-                if len(msg) <= _TOPIC_LEN + 4:
+                # wire format: _TOPIC (5 B) + seq u32 + wall_ts f64 BE (12 B) + jpeg
+                if len(msg) < _MSG_MIN + 1:
                     continue
-                seq = struct.unpack("!I", msg[_TOPIC_LEN: _TOPIC_LEN + 4])[0]
-                buf = np.frombuffer(msg[_TOPIC_LEN + 4:], dtype=np.uint8)
+                seq, server_ts = struct.unpack(_HDR_FMT, msg[_TOPIC_LEN: _TOPIC_LEN + _HDR_SIZE])
+                buf = np.frombuffer(msg[_TOPIC_LEN + _HDR_SIZE:], dtype=np.uint8)
                 frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
                 if frame is None:
                     continue
                 with self._frame_lock:
                     self._cached_frame = frame
                     self._cached_seq = seq
+                    self._cached_ts = server_ts
         finally:
             sub.close(linger=0)
 
