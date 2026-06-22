@@ -167,25 +167,23 @@ class RemoteDigitSensor(TactileSensorInterface):
 
     def _sub_loop(self) -> None:
         sub = self._ctx.socket(zmq.SUB)
-        sub.setsockopt(zmq.RCVHWM, 1)       # small ZMQ queue — we drain manually
-        sub.setsockopt(zmq.RCVBUF, 16384)   # cap OS TCP recv buffer (~1 frame) to prevent cross-machine backlog
+        # CONFLATE=1: ZMQ's I/O thread continuously drains the TCP receive buffer
+        # and keeps only the latest message in a 1-slot mailbox.  recv() always
+        # returns the freshest frame, no matter how many built up in TCP.
+        # This is safe with RCVTIMEO + direct recv() — the earlier CONFLATE bug
+        # was specific to poll() + CONFLATE (poll doesn't signal POLLIN when
+        # CONFLATE is set); direct recv() with a timeout has no such issue.
+        sub.setsockopt(zmq.CONFLATE, 1)
+        sub.setsockopt(zmq.RCVBUF, 16384)   # small TCP recv buffer; CONFLATE handles the rest
         sub.setsockopt(zmq.RCVTIMEO, 200)   # unblock every 200 ms to check _running
         sub.setsockopt(zmq.SUBSCRIBE, _TOPIC)
         sub.connect(f"tcp://{self._host}:{self._pub_port}")
         try:
             while self._running:
-                # Block until at least one frame arrives
                 try:
                     msg = sub.recv()
                 except zmq.error.Again:
                     continue  # 200 ms timeout — server quiet, recheck _running
-
-                # Drain any frames that queued while we were processing; keep the latest
-                while True:
-                    try:
-                        msg = sub.recv(zmq.NOBLOCK)
-                    except zmq.error.Again:
-                        break
 
                 # wire format: _TOPIC (5 B) + seq u32 + wall_ts f64 BE (12 B) + jpeg
                 if len(msg) < _MSG_MIN + 1:

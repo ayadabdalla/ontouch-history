@@ -52,13 +52,13 @@ def _annotate(frame: np.ndarray, fps: float, delta: float, touch: bool,
         cv2.putText(disp, "TOUCH",
                     (8, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2, cv2.LINE_AA)
     if cache_age_ms > _NO_SIGNAL_MS:
-        age_label = "NO SIGNAL"
-        age_color = (0, 0, 255)
+        cv2.putText(disp, "NO SIGNAL",
+                    (8, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2, cv2.LINE_AA)
     else:
-        age_label = f"cache={cache_age_ms:.1f}ms"
-        age_color = (0, 255, 0)
-    cv2.putText(disp, age_label,
-                (8, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.55, age_color, 2, cv2.LINE_AA)
+        # lag  = camera-capture → now (true end-to-end; needs NTP sync cross-machine)
+        # recv = time since SUB thread last received a ZMQ message (connection health)
+        cv2.putText(disp, f"lag={server_age_ms:.0f}ms  recv={cache_age_ms:.0f}ms",
+                    (8, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
     return disp
 
 
