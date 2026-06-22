@@ -68,6 +68,14 @@ class DigitZMQServer:
         self._running = False
         self._seq = 0
 
+        # Capture cache: _capture_loop writes here; _stream_loop reads.
+        # Separating the two threads means the publish thread always picks up
+        # the latest V4L2 frame rather than one that buffered while encoding.
+        self._cap_frame = None
+        self._cap_ts: float = 0.0   # wall-clock at capture time (used as wire timestamp)
+        self._cap_seq: int = 0
+        self._cap_cond = threading.Condition()
+
         print(f"[DigitZMQServer] pub=tcp://{host}:{pub_port}  rep=tcp://{host}:{self._rep_port}")
 
     def start(self) -> None:
@@ -75,7 +83,9 @@ class DigitZMQServer:
         print(f"[DigitZMQServer] serial={self._sensor.get_serial()}  quality={self._jpeg_quality}")
 
         self._running = True
-        stream_thread = threading.Thread(target=self._stream_loop, daemon=True)
+        capture_thread = threading.Thread(target=self._capture_loop, daemon=True, name="digit-cap")
+        stream_thread  = threading.Thread(target=self._stream_loop,  daemon=True, name="digit-pub")
+        capture_thread.start()
         stream_thread.start()
 
         print("[DigitZMQServer] Serving — Ctrl-C to stop")
@@ -85,13 +95,40 @@ class DigitZMQServer:
             print("\n[DigitZMQServer] Shutting down...")
         finally:
             self._running = False
+            with self._cap_cond:
+                self._cap_cond.notify_all()   # unblock stream thread's wait_for
+            capture_thread.join(timeout=2.0)
             stream_thread.join(timeout=2.0)
             self._sensor.disconnect()
             self._rep.close(linger=0)
             self._ctx.term()
             print("[DigitZMQServer] Done.")
 
-    # ── stream thread ─────────────────────────────────────────────────────────
+    # ── capture thread ────────────────────────────────────────────────────────
+
+    def _capture_loop(self) -> None:
+        """Drain V4L2 at full camera rate; always keep the latest raw frame.
+
+        Separating capture from encode+publish means the publish thread
+        never reads a buffered-while-encoding stale frame — it always picks
+        up whichever frame was most recently captured when it became free.
+        """
+        while self._running:
+            try:
+                frame = self._sensor.get_frame()
+            except Exception:
+                traceback.print_exc()
+                continue
+            if frame is None:
+                continue
+            ts = time.time()   # stamp as close to capture return as possible
+            with self._cap_cond:
+                self._cap_frame = frame
+                self._cap_ts = ts
+                self._cap_seq += 1
+                self._cap_cond.notify()
+
+    # ── publish thread ────────────────────────────────────────────────────────
 
     def _stream_loop(self) -> None:
         # Create and own the PUB socket here — ZMQ sockets belong to the
@@ -100,12 +137,23 @@ class DigitZMQServer:
         pub.setsockopt(zmq.SNDHWM, 1)      # drop immediately — never queue more than 1 frame
         pub.setsockopt(zmq.SNDBUF, 16384)  # cap OS TCP send buffer (~1 frame) to prevent cross-machine backlog
         pub.bind(f"tcp://{self._host}:{self._pub_port}")
+        last_seq = 0
         try:
             while self._running:
+                with self._cap_cond:
+                    # Block until capture thread delivers a frame we haven't published yet
+                    self._cap_cond.wait_for(
+                        lambda: self._cap_seq != last_seq or not self._running,
+                        timeout=0.5,
+                    )
+                    if not self._running:
+                        break
+                    frame = self._cap_frame
+                    ts    = self._cap_ts
+                    last_seq = self._cap_seq
+                if frame is None:
+                    continue
                 try:
-                    frame = self._sensor.get_frame()
-                    if frame is None:
-                        continue
                     ok, buf = cv2.imencode(
                         ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality]
                     )
@@ -113,7 +161,7 @@ class DigitZMQServer:
                         continue
                     jpeg_bytes = buf.tobytes()
                     self._seq += 1
-                    pub.send(_TOPIC + struct.pack(_HDR_FMT, self._seq, time.time()) + jpeg_bytes)
+                    pub.send(_TOPIC + struct.pack(_HDR_FMT, self._seq, ts) + jpeg_bytes)
                 except zmq.ZMQError:
                     break
                 except Exception:

@@ -40,6 +40,9 @@ def _gui_available() -> bool:
         return False
 
 
+_NO_SIGNAL_MS = 1000.0   # cache age above which we declare the server gone
+
+
 def _annotate(frame: np.ndarray, fps: float, delta: float, touch: bool,
               server_age_ms: float = 0.0, cache_age_ms: float = 0.0) -> np.ndarray:
     disp = frame.copy()
@@ -48,8 +51,14 @@ def _annotate(frame: np.ndarray, fps: float, delta: float, touch: bool,
     if touch:
         cv2.putText(disp, "TOUCH",
                     (8, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2, cv2.LINE_AA)
-    cv2.putText(disp, f"cache={cache_age_ms:.1f}ms",
-                (8, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2, cv2.LINE_AA)
+    if cache_age_ms > _NO_SIGNAL_MS:
+        age_label = "NO SIGNAL"
+        age_color = (0, 0, 255)
+    else:
+        age_label = f"cache={cache_age_ms:.1f}ms"
+        age_color = (0, 255, 0)
+    cv2.putText(disp, age_label,
+                (8, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.55, age_color, 2, cv2.LINE_AA)
     return disp
 
 
@@ -136,9 +145,12 @@ def _run_console(sensor: RemoteDigitSensor, meter: _Meter,
                 last_save = now
             if now - last_print >= 0.5:
                 tag = "TOUCH" if meter.delta > thresh else "     "
+                if cache_age_ms > _NO_SIGNAL_MS:
+                    age_str = "NO SIGNAL       "
+                else:
+                    age_str = f"srv={server_age_ms:5.0f}ms  cache={cache_age_ms:5.1f}ms"
                 sys.stdout.write(
-                    f"\r  {meter.fps:5.1f} fps   d={meter.delta:6.2f}"
-                    f"   srv={server_age_ms:6.0f}ms  cache={cache_age_ms:5.1f}ms   {tag}   "
+                    f"\r  {meter.fps:5.1f} fps   d={meter.delta:6.2f}   {age_str}   {tag}   "
                 )
                 sys.stdout.flush()
                 last_print = now

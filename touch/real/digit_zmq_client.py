@@ -27,10 +27,10 @@ class RemoteDigitSensor(TactileSensorInterface):
 
     The remote machine runs touch/real/scripts/digit_zmq_server.py.
 
-    Frame transport: ZMQ SUB with CONFLATE=1 — a background thread continuously
-    receives the server's PUB stream and keeps only the latest frame in memory.
-    get_frame() reads from that cache; it never blocks on the network, so it is
-    safe to call from a GUI thread.
+    Frame transport: ZMQ SUB — a background thread continuously receives the
+    server's PUB stream, drains any queued messages to keep only the latest,
+    and stores it in a frame cache. get_frame() reads from that cache; it never
+    blocks on the network, so it is safe to call from a GUI thread.
 
     Control (ping / get_serial / set_intensity): ZMQ REQ/REP on port+1.
 
