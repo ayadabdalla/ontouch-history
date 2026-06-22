@@ -10,9 +10,11 @@ Frame message (single frame on PUB):
     b"digit" + struct.pack("!I", seq) + jpeg_bytes
 
 Control protocol (REP, JSON):
-    {"cmd": "ping"}                         → {"ok": true}
-    {"cmd": "get_serial"}                   → {"serial": "D12345"}
-    {"cmd": "set_intensity", "r":, "g":, "b":} → {"ok": true} | {"error": "..."}
+    {"cmd": "ping"}                              → {"ok": true}
+    {"cmd": "get_serial"}                        → {"serial": "D12345"}
+    {"cmd": "set_intensity", "r":, "g":, "b":}  → {"ok": true} | {"error": "..."}
+
+Frames are published only over PUB — there is no get_frame REP command.
 
 Usage:
     python digit_zmq_server.py --serial D12345
@@ -21,10 +23,8 @@ Usage:
 
 import argparse
 import struct
-import sys
 import threading
 import traceback
-from typing import Optional
 
 import cv2
 import zmq
@@ -64,7 +64,6 @@ class DigitZMQServer:
         # be used from the thread that created them
         self._running = False
         self._seq = 0
-        self._latest_frame_bytes: Optional[bytes] = None
 
         print(f"[DigitZMQServer] pub=tcp://{host}:{pub_port}  rep=tcp://{host}:{self._rep_port}")
 
@@ -111,7 +110,6 @@ class DigitZMQServer:
                         continue
                     jpeg_bytes = buf.tobytes()
                     self._seq += 1
-                    self._latest_frame_bytes = jpeg_bytes
                     pub.send(_TOPIC + struct.pack("!I", self._seq) + jpeg_bytes)
                 except zmq.ZMQError:
                     break
@@ -143,14 +141,6 @@ class DigitZMQServer:
                     self._rep.send_json({"ok": True})
                 except Exception as e:
                     self._rep.send_json({"error": str(e)})
-            elif cmd == "get_frame":
-                frame_bytes = self._latest_frame_bytes
-                if frame_bytes is not None:
-                    self._rep.send_multipart(
-                        [b"ok", struct.pack("!I", self._seq), frame_bytes]
-                    )
-                else:
-                    self._rep.send_multipart([b"none", b"\x00\x00\x00\x00", b""])
             else:
                 self._rep.send_json({"error": f"unknown cmd: {cmd!r}"})
 

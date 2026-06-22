@@ -13,20 +13,28 @@ from touch.base import TactileSensorInterface
 from touch.preprocessing.base import PreprocessingInterface
 
 _DEFAULT_PORT = 9100
+_TOPIC = b"digit"
+_TOPIC_LEN = len(_TOPIC)
 
 
 class RemoteDigitSensor(TactileSensorInterface):
     """
     Drop-in replacement for DigitSensor when the sensor is on a remote machine.
 
-    The remote machine runs touch/real/scripts/digit_zmq_server.py. Each
-    get_frame() call sends a REQ to the server's REP socket (port+1) and
-    returns the server's current frame — always fresh, zero buffering lag.
+    The remote machine runs touch/real/scripts/digit_zmq_server.py.
+
+    Frame transport: ZMQ SUB with CONFLATE=1 — a background thread continuously
+    receives the server's PUB stream and keeps only the latest frame in memory.
+    get_frame() reads from that cache; it never blocks on the network, so it is
+    safe to call from a GUI thread.
+
+    Control (ping / get_serial / set_intensity): ZMQ REQ/REP on port+1.
 
     Usage:
         sensor = RemoteDigitSensor(host="192.168.1.10", port=9100)
-        sensor.connect()
-        frame = sensor.get_frame()   # np.ndarray same as local DigitSensor
+        sensor.connect()          # starts background SUB thread, waits for first frame
+        frame = sensor.get_frame()
+        sensor.disconnect()
     """
 
     def __init__(
@@ -34,21 +42,28 @@ class RemoteDigitSensor(TactileSensorInterface):
         host: str,
         port: int = _DEFAULT_PORT,
         preprocessing: Optional[PreprocessingInterface] = None,
-        jpeg_quality: int = 85,
         first_frame_timeout: float = 5.0,
     ) -> None:
         super().__init__(preprocessing=preprocessing)
         self._host = host
         self._pub_port = port
         self._rep_port = port + 1
-        self._jpeg_quality = jpeg_quality
         self._first_frame_timeout = first_frame_timeout
 
         self._ctx = zmq.Context()
+
+        # REQ/REP for control — owned by main thread
         self._req: Optional[zmq.Socket] = None
         self._req_lock = threading.Lock()
         self._serial: Optional[str] = None
+
+        # Frame cache written by SUB thread, read by get_frame()
+        self._cached_frame: Optional[np.ndarray] = None
         self._cached_seq: int = -1
+        self._frame_lock = threading.Lock()
+
+        self._running = False
+        self._sub_thread: Optional[threading.Thread] = None
 
     # ── TactileSensorInterface ────────────────────────────────────────────────
 
@@ -78,37 +93,37 @@ class RemoteDigitSensor(TactileSensorInterface):
                 f"DIGIT ZMQ server at {self._host}:{self._rep_port} timed out on get_serial."
             )
 
+        self._running = True
+        self._sub_thread = threading.Thread(target=self._sub_loop, daemon=True, name="digit-sub")
+        self._sub_thread.start()
+
+        deadline = time.monotonic() + self._first_frame_timeout
+        while True:
+            with self._frame_lock:
+                if self._cached_frame is not None:
+                    break
+            if time.monotonic() >= deadline:
+                self._running = False
+                raise RuntimeError(
+                    f"Timed out waiting for first frame from DIGIT ZMQ server at {self._host}"
+                )
+            time.sleep(0.005)
+
     def disconnect(self) -> None:
+        self._running = False
+        if self._sub_thread is not None:
+            self._sub_thread.join(timeout=2.0)
+            self._sub_thread = None
         if self._req is not None:
             self._req.close(linger=0)
             self._req = None
         self._ctx.term()
 
     def _get_raw_frame(self) -> np.ndarray:
-        deadline = time.monotonic() + self._first_frame_timeout
-        while True:
-            with self._req_lock:
-                try:
-                    self._req.send_json({"cmd": "get_frame"})
-                    parts = self._req.recv_multipart()
-                except zmq.error.Again:
-                    raise RuntimeError(
-                        f"DIGIT ZMQ server at {self._host} did not respond to get_frame"
-                    )
-            if len(parts) >= 3 and parts[0] == b"ok":
-                break
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    f"Timed out waiting for first frame from DIGIT ZMQ server at {self._host}"
-                )
-            time.sleep(0.01)
-        seq = struct.unpack("!I", parts[1])[0]
-        buf = np.frombuffer(parts[2], dtype=np.uint8)
-        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-        if frame is None:
-            raise RuntimeError("JPEG decode failed")
-        self._cached_seq = seq
-        return frame
+        with self._frame_lock:
+            if self._cached_frame is None:
+                raise RuntimeError("No frame available — call connect() first")
+            return self._cached_frame.copy()
 
     def get_serial(self) -> str:
         return self._serial or ""
@@ -117,6 +132,34 @@ class RemoteDigitSensor(TactileSensorInterface):
     def frame_seq(self) -> int:
         """Sequence number of the most recently received frame (-1 before first)."""
         return self._cached_seq
+
+    # ── background SUB thread ─────────────────────────────────────────────────
+
+    def _sub_loop(self) -> None:
+        sub = self._ctx.socket(zmq.SUB)
+        # Keep only the latest frame — prevents backlog accumulation entirely
+        sub.setsockopt(zmq.CONFLATE, 1)
+        sub.setsockopt(zmq.RCVBUF, 32768)
+        sub.setsockopt(zmq.SUBSCRIBE, _TOPIC)
+        sub.connect(f"tcp://{self._host}:{self._pub_port}")
+        try:
+            while self._running:
+                if not sub.poll(timeout=200):
+                    continue
+                msg = sub.recv()
+                # wire format: b"digit" (5 bytes) + seq uint32 BE (4 bytes) + jpeg
+                if len(msg) <= _TOPIC_LEN + 4:
+                    continue
+                seq = struct.unpack("!I", msg[_TOPIC_LEN: _TOPIC_LEN + 4])[0]
+                buf = np.frombuffer(msg[_TOPIC_LEN + 4:], dtype=np.uint8)
+                frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                if frame is None:
+                    continue
+                with self._frame_lock:
+                    self._cached_frame = frame
+                    self._cached_seq = seq
+        finally:
+            sub.close(linger=0)
 
     # ── extras ────────────────────────────────────────────────────────────────
 
