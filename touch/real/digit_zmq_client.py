@@ -64,18 +64,29 @@ class RemoteDigitSensor(TactileSensorInterface):
         self._req.connect(f"tcp://{self._host}:{self._rep_port}")
 
         self._req.send_json({"cmd": "ping"})
-        if not self._req.recv_json().get("ok"):
+        try:
+            resp = self._req.recv_json()
+        except zmq.error.Again:
             raise RuntimeError(
                 f"DIGIT ZMQ server at {self._host}:{self._rep_port} did not respond — "
                 "check that digit_zmq_server.py is running."
             )
+        if not resp.get("ok"):
+            raise RuntimeError(
+                f"DIGIT ZMQ server at {self._host}:{self._rep_port} returned unexpected ping response."
+            )
 
         self._req.send_json({"cmd": "get_serial"})
-        self._serial = self._req.recv_json().get("serial")
+        try:
+            self._serial = self._req.recv_json().get("serial")
+        except zmq.error.Again:
+            raise RuntimeError(
+                f"DIGIT ZMQ server at {self._host}:{self._rep_port} timed out on get_serial."
+            )
 
         self._running = True
         self._thread = threading.Thread(
-            target=self._sub_loop, name="digit-zmq-sub", daemon=True
+            target=self._pull_loop, name="digit-zmq-pull", daemon=True
         )
         self._thread.start()
 
@@ -109,49 +120,42 @@ class RemoteDigitSensor(TactileSensorInterface):
         """Sequence number of the most recently received frame (-1 before first)."""
         return self._cached_seq
 
-    # ── subscriber thread ─────────────────────────────────────────────────────
+    # ── pull thread ───────────────────────────────────────────────────────────
 
-    def _sub_loop(self) -> None:
-        sub = self._ctx.socket(zmq.SUB)
-        sub.setsockopt(zmq.CONFLATE, 1)
-        # Cap kernel TCP receive buffer: prevents the kernel from absorbing a large
-        # backlog of frames that CONFLATE can't reach. Without this, on a slow link
-        # the kernel buffer alone can hold minutes of frames.
-        sub.setsockopt(zmq.RCVBUF, 32768)  # 32 KB → ~64 KB effective (kernel doubles it) ≈ 2 JPEG frames
-        sub.setsockopt_string(zmq.SUBSCRIBE, "digit")
-        sub.connect(f"tcp://{self._host}:{self._pub_port}")
-        # Wait for the connection + subscription handshake, then drain any frames
-        # that arrived during that window so we start from a live frame.
-        time.sleep(0.1)
-        while sub.poll(timeout=0):
-            try:
-                sub.recv(zmq.NOBLOCK)
-            except zmq.ZMQError:
-                break
+    def _pull_loop(self) -> None:
+        def _make_sock() -> zmq.Socket:
+            s = self._ctx.socket(zmq.REQ)
+            s.setsockopt(zmq.RCVTIMEO, 500)
+            s.connect(f"tcp://{self._host}:{self._rep_port}")
+            return s
+
+        pull = _make_sock()
         try:
             while self._running:
-                if not sub.poll(timeout=200):
+                try:
+                    pull.send_json({"cmd": "get_frame"})
+                except zmq.ZMQError:
+                    pull.close(linger=0)
+                    pull = _make_sock()
                     continue
-                # Drain all immediately-available messages and keep only the last.
-                # CONFLATE=1 caps the ZMQ queue to 1, but this explicit drain also
-                # handles any residual kernel-buffer backlog that bypasses CONFLATE.
-                msg = None
-                while True:
-                    try:
-                        msg = sub.recv(zmq.NOBLOCK)
-                    except zmq.ZMQError:
-                        break
-                if msg is None:
+                try:
+                    parts = pull.recv_multipart()
+                except zmq.error.Again:
+                    pull.close(linger=0)
+                    pull = _make_sock()
                     continue
-                seq = struct.unpack("!I", msg[5:9])[0]
-                buf = np.frombuffer(msg[9:], dtype=np.uint8)
+                if len(parts) < 3 or parts[0] != b"ok":
+                    time.sleep(0.01)
+                    continue
+                seq = struct.unpack("!I", parts[1])[0]
+                buf = np.frombuffer(parts[2], dtype=np.uint8)
                 frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
                 if frame is not None:
                     with self._lock:
                         self._cached = frame
                         self._cached_seq = seq
         finally:
-            sub.close(linger=0)
+            pull.close(linger=0)
 
     # ── extras ────────────────────────────────────────────────────────────────
 
