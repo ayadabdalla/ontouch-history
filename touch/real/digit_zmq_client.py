@@ -137,16 +137,25 @@ class RemoteDigitSensor(TactileSensorInterface):
 
     def _sub_loop(self) -> None:
         sub = self._ctx.socket(zmq.SUB)
-        # Keep only the latest frame — prevents backlog accumulation entirely
-        sub.setsockopt(zmq.CONFLATE, 1)
-        sub.setsockopt(zmq.RCVBUF, 32768)
+        sub.setsockopt(zmq.RCVHWM, 2)       # small ZMQ queue — we drain manually
+        sub.setsockopt(zmq.RCVTIMEO, 200)   # unblock every 200 ms to check _running
         sub.setsockopt(zmq.SUBSCRIBE, _TOPIC)
         sub.connect(f"tcp://{self._host}:{self._pub_port}")
         try:
             while self._running:
-                if not sub.poll(timeout=200):
-                    continue
-                msg = sub.recv()
+                # Block until at least one frame arrives
+                try:
+                    msg = sub.recv()
+                except zmq.error.Again:
+                    continue  # 200 ms timeout — server quiet, recheck _running
+
+                # Drain any frames that queued while we were processing; keep the latest
+                while True:
+                    try:
+                        msg = sub.recv(zmq.NOBLOCK)
+                    except zmq.error.Again:
+                        break
+
                 # wire format: b"digit" (5 bytes) + seq uint32 BE (4 bytes) + jpeg
                 if len(msg) <= _TOPIC_LEN + 4:
                     continue

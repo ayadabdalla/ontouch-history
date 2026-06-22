@@ -94,8 +94,7 @@ class DigitZMQServer:
         # Create and own the PUB socket here — ZMQ sockets belong to the
         # thread that created them; crossing threads silently breaks sending.
         pub = self._ctx.socket(zmq.PUB)
-        pub.setsockopt(zmq.SNDHWM, 2)  # never buffer stale frames
-        pub.setsockopt(zmq.SNDBUF, 32768)  # 32 KB → ~64 KB effective; pairs with client RCVBUF
+        pub.setsockopt(zmq.SNDHWM, 2)  # drop frames rather than queue stale ones
         pub.bind(f"tcp://{self._host}:{self._pub_port}")
         try:
             while self._running:
