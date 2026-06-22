@@ -167,8 +167,8 @@ class RemoteDigitSensor(TactileSensorInterface):
 
     def _sub_loop(self) -> None:
         sub = self._ctx.socket(zmq.SUB)
-        sub.setsockopt(zmq.RCVHWM, 2)       # small ZMQ queue — we drain manually
-        sub.setsockopt(zmq.RCVBUF, 65536)   # cap OS TCP recv buffer (~2 frames) to prevent cross-machine backlog
+        sub.setsockopt(zmq.RCVHWM, 1)       # small ZMQ queue — we drain manually
+        sub.setsockopt(zmq.RCVBUF, 16384)   # cap OS TCP recv buffer (~1 frame) to prevent cross-machine backlog
         sub.setsockopt(zmq.RCVTIMEO, 200)   # unblock every 200 ms to check _running
         sub.setsockopt(zmq.SUBSCRIBE, _TOPIC)
         sub.connect(f"tcp://{self._host}:{self._pub_port}")

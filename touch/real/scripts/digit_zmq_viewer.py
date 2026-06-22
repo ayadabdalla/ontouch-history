@@ -43,11 +43,13 @@ def _gui_available() -> bool:
 def _annotate(frame: np.ndarray, fps: float, delta: float, touch: bool,
               server_age_ms: float = 0.0, cache_age_ms: float = 0.0) -> np.ndarray:
     disp = frame.copy()
-    color = (0, 0, 255) if touch else (0, 255, 0)
-    line1 = f"{fps:4.0f} fps  d={delta:5.2f}" + ("  TOUCH" if touch else "")
-    line2 = f"server_age={server_age_ms:.0f}ms  cache={cache_age_ms:.0f}ms"
-    cv2.putText(disp, line1, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
-    cv2.putText(disp, line2, (8, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+    cv2.putText(disp, f"{fps:4.0f} fps  d={delta:5.2f}",
+                (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2, cv2.LINE_AA)
+    if touch:
+        cv2.putText(disp, "TOUCH",
+                    (8, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2, cv2.LINE_AA)
+    cv2.putText(disp, f"cache={cache_age_ms:.1f}ms",
+                (8, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2, cv2.LINE_AA)
     return disp
 
 

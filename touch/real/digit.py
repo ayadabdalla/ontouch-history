@@ -193,12 +193,15 @@ class DigitSensor(TactileSensorInterface):
         return False
 
     def _minimize_capture_latency(self) -> None:
-        """Cap the driver's capture queue to 1 frame so read() returns the freshest
-        frame instead of draining a backlog. digit-interface opens the device with
-        the default (multi-frame) buffer, which adds steady-state latency if the
-        consumer ever reads below the camera's frame rate. We reach into the
-        underlying cv2.VideoCapture (name-mangled as _Digit__dev) and set it
-        post-open — best effort, since not every backend honors it after open."""
+        """Minimize V4L2 buffer latency so get_frame() returns the freshest frame.
+
+        Two-pronged approach:
+        1. Try to shrink the V4L2 buffer to 1 frame via CAP_PROP_BUFFERSIZE — best
+           effort, V4L2 often ignores this when set after open().
+        2. Unconditionally drain whatever is currently buffered by grabbing and
+           discarding up to 8 frames — eliminates any stale frames accumulated
+           since the device was opened, regardless of whether (1) worked.
+        """
         cap = getattr(self._digit, "_Digit__dev", None)
         if cap is None:
             return
@@ -206,6 +209,10 @@ class DigitSensor(TactileSensorInterface):
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         except Exception:
             pass
+        # Drain stale frames regardless of whether the buffer-size set worked.
+        # grab() fetches the next kernel buffer slot without decoding — cheap.
+        for _ in range(8):
+            cap.grab()
 
     def _reconnect_with_backoff(self) -> None:
         delay = _RECONNECT_BASE_DELAY
