@@ -4,10 +4,10 @@ DIGIT tactile sensor ZMQ server.
 
 Runs on the machine physically connected to the DIGIT sensor. Publishes
 JPEG frames over a ZMQ PUB socket and handles control requests over a ZMQ
-REP socket. Replaces the XML-RPC server.
+REP socket.
 
-Frame message (single frame on PUB):
-    b"digit" + struct.pack("!I", seq) + jpeg_bytes
+Frame message (PUB):
+    b"digit" + struct.pack("!Id", seq, wall_time) + jpeg_bytes
 
 Control protocol (REP, JSON):
     {"cmd": "ping"}                              → {"ok": true}
@@ -97,8 +97,8 @@ class DigitZMQServer:
         # Create and own the PUB socket here — ZMQ sockets belong to the
         # thread that created them; crossing threads silently breaks sending.
         pub = self._ctx.socket(zmq.PUB)
-        pub.setsockopt(zmq.SNDHWM, 2)      # drop frames rather than queue stale ones
-        pub.setsockopt(zmq.SNDBUF, 65536)  # cap OS TCP send buffer (~2 frames) to prevent cross-machine backlog
+        pub.setsockopt(zmq.SNDHWM, 1)      # drop immediately — never queue more than 1 frame
+        pub.setsockopt(zmq.SNDBUF, 16384)  # cap OS TCP send buffer (~1 frame) to prevent cross-machine backlog
         pub.bind(f"tcp://{self._host}:{self._pub_port}")
         try:
             while self._running:
