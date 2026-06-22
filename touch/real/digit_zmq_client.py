@@ -19,11 +19,9 @@ class RemoteDigitSensor(TactileSensorInterface):
     """
     Drop-in replacement for DigitSensor when the sensor is on a remote machine.
 
-    The remote machine runs touch/real/scripts/digit_zmq_server.py. Frames
-    arrive over ZMQ PUB/SUB; control uses ZMQ REQ/REP on port+1.
-
-    A background thread receives frames continuously with CONFLATE=1 so
-    get_frame() always returns the freshest frame without a network round trip.
+    The remote machine runs touch/real/scripts/digit_zmq_server.py. Each
+    get_frame() call sends a REQ to the server's REP socket (port+1) and
+    returns the server's current frame — always fresh, zero buffering lag.
 
     Usage:
         sensor = RemoteDigitSensor(host="192.168.1.10", port=9100)
@@ -48,13 +46,9 @@ class RemoteDigitSensor(TactileSensorInterface):
 
         self._ctx = zmq.Context()
         self._req: Optional[zmq.Socket] = None
+        self._req_lock = threading.Lock()
         self._serial: Optional[str] = None
-
-        self._lock = threading.Lock()
-        self._cached: Optional[np.ndarray] = None
         self._cached_seq: int = -1
-        self._running = False
-        self._thread: Optional[threading.Thread] = None
 
     # ── TactileSensorInterface ────────────────────────────────────────────────
 
@@ -84,17 +78,7 @@ class RemoteDigitSensor(TactileSensorInterface):
                 f"DIGIT ZMQ server at {self._host}:{self._rep_port} timed out on get_serial."
             )
 
-        self._running = True
-        self._thread = threading.Thread(
-            target=self._pull_loop, name="digit-zmq-pull", daemon=True
-        )
-        self._thread.start()
-
     def disconnect(self) -> None:
-        self._running = False
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
         if self._req is not None:
             self._req.close(linger=0)
             self._req = None
@@ -103,14 +87,28 @@ class RemoteDigitSensor(TactileSensorInterface):
     def _get_raw_frame(self) -> np.ndarray:
         deadline = time.monotonic() + self._first_frame_timeout
         while True:
-            with self._lock:
-                if self._cached is not None:
-                    return self._cached.copy()
+            with self._req_lock:
+                try:
+                    self._req.send_json({"cmd": "get_frame"})
+                    parts = self._req.recv_multipart()
+                except zmq.error.Again:
+                    raise RuntimeError(
+                        f"DIGIT ZMQ server at {self._host} did not respond to get_frame"
+                    )
+            if len(parts) >= 3 and parts[0] == b"ok":
+                break
             if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"Timed out waiting for first frame from DIGIT ZMQ server at {self._host}"
                 )
-            time.sleep(0.002)
+            time.sleep(0.01)
+        seq = struct.unpack("!I", parts[1])[0]
+        buf = np.frombuffer(parts[2], dtype=np.uint8)
+        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise RuntimeError("JPEG decode failed")
+        self._cached_seq = seq
+        return frame
 
     def get_serial(self) -> str:
         return self._serial or ""
@@ -120,50 +118,14 @@ class RemoteDigitSensor(TactileSensorInterface):
         """Sequence number of the most recently received frame (-1 before first)."""
         return self._cached_seq
 
-    # ── pull thread ───────────────────────────────────────────────────────────
-
-    def _pull_loop(self) -> None:
-        def _make_sock() -> zmq.Socket:
-            s = self._ctx.socket(zmq.REQ)
-            s.setsockopt(zmq.RCVTIMEO, 500)
-            s.connect(f"tcp://{self._host}:{self._rep_port}")
-            return s
-
-        pull = _make_sock()
-        try:
-            while self._running:
-                try:
-                    pull.send_json({"cmd": "get_frame"})
-                except zmq.ZMQError:
-                    pull.close(linger=0)
-                    pull = _make_sock()
-                    continue
-                try:
-                    parts = pull.recv_multipart()
-                except zmq.error.Again:
-                    pull.close(linger=0)
-                    pull = _make_sock()
-                    continue
-                if len(parts) < 3 or parts[0] != b"ok":
-                    time.sleep(0.01)
-                    continue
-                seq = struct.unpack("!I", parts[1])[0]
-                buf = np.frombuffer(parts[2], dtype=np.uint8)
-                frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-                if frame is not None:
-                    with self._lock:
-                        self._cached = frame
-                        self._cached_seq = seq
-        finally:
-            pull.close(linger=0)
-
     # ── extras ────────────────────────────────────────────────────────────────
 
     def set_intensity_rgb(self, r: int, g: int, b: int) -> None:
         if self._req is None:
             raise RuntimeError("Not connected")
-        self._req.send_json({"cmd": "set_intensity", "r": r, "g": g, "b": b})
-        resp = self._req.recv_json()
+        with self._req_lock:
+            self._req.send_json({"cmd": "set_intensity", "r": r, "g": g, "b": b})
+            resp = self._req.recv_json()
         if "error" in resp:
             raise RuntimeError(resp["error"])
 
@@ -171,7 +133,8 @@ class RemoteDigitSensor(TactileSensorInterface):
         try:
             if self._req is None:
                 return False
-            self._req.send_json({"cmd": "ping"})
-            return bool(self._req.recv_json().get("ok"))
+            with self._req_lock:
+                self._req.send_json({"cmd": "ping"})
+                return bool(self._req.recv_json().get("ok"))
         except Exception:
             return False
