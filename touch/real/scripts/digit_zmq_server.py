@@ -134,11 +134,9 @@ class DigitZMQServer:
         # Create and own the PUB socket here — ZMQ sockets belong to the
         # thread that created them; crossing threads silently breaks sending.
         pub = self._ctx.socket(zmq.PUB)
-        # CONFLATE=1: when a new frame arrives before the previous one has been
-        # sent, replace the queued frame with the new one instead of dropping it.
-        # SNDHWM=1 would drop the *new* message; CONFLATE keeps the *latest*.
-        pub.setsockopt(zmq.CONFLATE, 1)
-        pub.setsockopt(zmq.SNDBUF, 16384)  # keep OS TCP send buffer small
+        pub.setsockopt(zmq.SNDHWM, 1)      # hard cap: ZMQ internal send queue ≤ 1 frame
+        pub.setsockopt(zmq.CONFLATE, 1)    # if supported: replace queued frame with latest
+        pub.setsockopt(zmq.SNDBUF, 16384)  # cap OS TCP send buffer
         pub.bind(f"tcp://{self._host}:{self._pub_port}")
         last_seq = 0
         try:
