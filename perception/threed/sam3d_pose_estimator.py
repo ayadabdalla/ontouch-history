@@ -62,7 +62,7 @@ class _SAM3DModel:
     """Thin bridge to Meta's SAM3D InferencePipelinePointMap."""
 
     def __init__(self, config_file: str, compile: bool = False) -> None:
-        os.environ["CUDA_HOME"] = os.environ.get("CONDA_PREFIX", "")
+        os.environ["CUDA_HOME"] = os.environ.get("CONDA_PREFIX") or os.environ.get("CUDA_HOME", "/usr/local/cuda")
         os.environ["LIDRA_SKIP_INIT"] = "true"
         config = OmegaConf.load(config_file)
         config.rendering_engine = "pytorch3d"

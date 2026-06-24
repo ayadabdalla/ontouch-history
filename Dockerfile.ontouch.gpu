@@ -61,25 +61,44 @@ RUN --mount=type=ssh,uid=$USER_UID bash -c \
     'grep -v "^ontouch==" /ontouch/requirements_gpu.txt \
      | pip install -r /dev/stdin'
 
-# ── sam3d_objects and its heavy deps (commented out — uncomment when needed) ──
+# ── SAM2 real-time ────────────────────────────────────────────────────────────
+# setup.py uses CUDAExtension at build time → requires --no-build-isolation so
+# torch is visible during the build; the SSH mount provides access to the private fork.
+RUN --mount=type=ssh,uid=$USER_UID pip install --no-build-isolation \
+    "git+ssh://git@github.com/Gy920/segment-anything-2-real-time.git@e3623cda3f748df999f76db663f08da7a884a820#egg=SAM_2"
+
+# ── SAM3 ──────────────────────────────────────────────────────────────────────
+# Public repo, cloned into the venv src tree for consistency with other editable installs.
+# pycocotools is needed at runtime (sam3/agent/helpers/rle.py).
+# facebook/sam3 is gated on HuggingFace (HTTP 401 without auth). Weights download lazily
+# on first call to build_sam3_video_predictor(). Run once inside the container:
+#   hf auth login --token YOUR_TOKEN
+# transformers is NOT used by SAM3 (confirmed: zero references across all 170 source files).
+RUN git clone https://github.com/facebookresearch/sam3.git /opt/ontouch/src/sam3 \
+    && cd /opt/ontouch/src/sam3 \
+    && git checkout 5dd401d1c5c1d5c3eedff06d41b77af824517619 \
+    && pip install -e . \
+    && pip install pycocotools
+
+# ── SAM3D stack ───────────────────────────────────────────────────────────────
 # auto-gptq: PyPI source appends +cu{version} at build time, causing pip's version
 # consistency check to fail. Install from direct tarball URL to bypass it.
 # CUDA extension disabled — incompatible with torch 2.7+ (removed AT dispatch API).
-# RUN curl -L -o /tmp/auto_gptq.tar.gz \
-#         "https://files.pythonhosted.org/packages/90/e5/b22697903982284fe284568fb2663a2196694a8eee637f5cf4ccfe435a38/auto_gptq-0.7.1.tar.gz" \
-#     && BUILD_CUDA_EXT=0 pip install --no-build-isolation /tmp/auto_gptq.tar.gz \
-#     && rm /tmp/auto_gptq.tar.gz
+RUN curl -L -o /tmp/auto_gptq.tar.gz \
+        "https://files.pythonhosted.org/packages/90/e5/b22697903982284fe284568fb2663a2196694a8eee637f5cf4ccfe435a38/auto_gptq-0.7.1.tar.gz" \
+    && BUILD_CUDA_EXT=0 pip install --no-build-isolation /tmp/auto_gptq.tar.gz \
+    && rm /tmp/auto_gptq.tar.gz
 
 # pytorch3d: no pre-built wheels for cp312+cu12; source build takes ~20-40 min.
 # TORCH_CUDA_ARCH_LIST limits compilation to sm_86 only (avoids compiling all archs).
 # Ninja must be installed (above) for parallel compilation — without it falls back
 # to sequential distutils which is 5-10x slower.
-# RUN TORCH_CUDA_ARCH_LIST="8.6" pip install --no-build-isolation \
-#     "git+https://github.com/facebookresearch/pytorch3d.git@75ebeeaea0908c5527e7b1e305fbc7681382db47"
+RUN TORCH_CUDA_ARCH_LIST="8.6" pip install --no-build-isolation \
+    "git+https://github.com/facebookresearch/pytorch3d.git@75ebeeaea0908c5527e7b1e305fbc7681382db47"
 
 # flash_attn: pre-built wheel to avoid ~60 min source compilation.
-# RUN pip install \
-#     "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.7cxx11abiFALSE-cp312-cp312-linux_x86_64.whl"
+RUN pip install \
+    "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.7cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
 
 # flash_attn version conflict: sam3d_objects hard-pins flash-attn==2.8.3, but xformers
 # (pulled in by Sparsh) only certifies 2.7.1–2.7.4 and raises an ImportError at import
@@ -89,32 +108,29 @@ RUN --mount=type=ssh,uid=$USER_UID bash -c \
 ENV XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
 
 # sam3d_objects: editable install with --no-deps (deps managed above).
-# Requires /sam-3d-objects to be bind-mounted or COPYed into the image.
-# Set LIDRA_SKIP_INIT=1 at runtime — sam3d_objects/init.py is missing from source.
-# RUN pip install --no-build-isolation --no-deps -e /sam-3d-objects
-# Additional deps not pulled in by --no-deps but required at runtime:
-# RUN pip install astor==0.8.1 easydict plyfile optree==0.14.1 \
-#     xatlas pyvista pymeshfix igraph \
-#     "git+https://github.com/EasternJournalist/utils3d.git@d790d33" \
-#     "git+https://github.com/microsoft/MoGe.git@a8c37341bc0325ca99b9d57981cc3bb2bd3e255b"
+# Requires /sam-3d-objects to be bind-mounted or COPYed into the image at build time.
+# LIDRA_SKIP_INIT and CUDA_HOME are set programmatically in sam3d_pose_estimator.py.
+RUN pip install --no-build-isolation --no-deps -e /sam-3d-objects
+
+# Additional deps not pulled in by --no-deps but required at runtime.
+# MoGe installed with --no-deps to skip gradio (not needed for inference).
+# utils3d pinned to MoGe's required commit (3913c65d) to avoid version conflict.
+RUN pip install astor==0.8.1 easydict plyfile optree==0.14.1 \
+    xatlas pyvista pymeshfix igraph \
+    "git+https://github.com/EasternJournalist/utils3d.git@3913c65d81e05e47b9f367250cf8c0f7462a0900" \
+    && pip install --no-deps \
+       "git+https://github.com/microsoft/MoGe.git@a8c37341bc0325ca99b9d57981cc3bb2bd3e255b"
+
 # kaolin: no pre-built wheels for torch 2.7+; S3 bucket only goes up to torch 2.4.
 # Must build from source — ninja (installed above) speeds up compilation.
-# RUN pip install spconv-cu126 \
-#     && TORCH_CUDA_ARCH_LIST="8.6" pip install --no-build-isolation \
-#        git+https://github.com/NVIDIAGameWorks/kaolin.git
+RUN pip install spconv-cu126 \
+    && TORCH_CUDA_ARCH_LIST="8.6" pip install --no-build-isolation \
+       git+https://github.com/NVIDIAGameWorks/kaolin.git
 
-## sam3
-# git clone https://github.com/facebookresearch/sam3.git
-# cd sam3
-# pip install -e .
-# pip install pycocotools
-# login to huggingface
-# pip install huggingface-hub
-# pip install -U "huggingface_hub[cli]"
-# hf auth login --token YOUR_TOKEN
-
-# to fix sam3d after installing sam3
-#  pip install transformers -U
+# transformers: sam3d_objects requires newer than the 4.52.4 pinned in requirements_gpu.txt.
+# Pinned to latest stable 4.x to avoid 5.x API breaks in other packages (sparsh etc.).
+# requirements_gpu.txt is updated to match.
+RUN pip install "transformers==4.57.6"
 
 # ── Copy source last so pip layers above stay cached on code-only changes ─────
 COPY --chown=$USERNAME:$USERNAME . /ontouch

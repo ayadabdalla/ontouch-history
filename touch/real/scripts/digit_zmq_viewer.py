@@ -107,11 +107,12 @@ def _run_gui(sensor: RemoteDigitSensor, meter: _Meter,
     win = "DIGIT"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     t_start = last_save = time.monotonic()
+    last_rec_seq = -1
     while True:
         frame, seq, server_age_ms, cache_age_ms = sensor.get_frame_with_seq()
         meter.update(frame, seq)
-        if record_buf is not None and seq != getattr(_run_gui, "_last_rec_seq", -1):
-            _run_gui._last_rec_seq = seq
+        if record_buf is not None and seq != last_rec_seq:
+            last_rec_seq = seq
             record_buf.append(frame.copy())
         disp = _annotate(frame, meter.fps, meter.delta, meter.delta > thresh,
                          server_age_ms, cache_age_ms)

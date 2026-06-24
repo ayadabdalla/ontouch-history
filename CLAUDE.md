@@ -280,8 +280,8 @@ Build the image first, then open in VS Code → "Reopen in Container". The devco
 - Runs with `--gpus all` and `--group-add 992` (host render group on Ubuntu — adjust `runArgs` if yours differs)
 - Bind-mounts the workspace at `/ontouch` (edits are live immediately); the venv at `/opt/ontouch` is never shadowed
 - Bind-mounts machine-specific dataset drives (`/d2t_data`, `/mnt/dataset_drive/ayad`) — edit the `mounts` array for your machine
-- Stores the venv in named volume `ontouch-gpu-venv` (seeded from the image, persists across rebuilds — delete it with `docker volume rm ontouch-gpu-venv` before rebuilding when `requirements_gpu.txt` changes)
-- Stores VS Code server state in named volume `ontouch-gpu-vscode-server` (extensions persist across rebuilds)
+- The venv at `/opt/ontouch` lives in the container's writable layer (no named volume). Install interactively, then `docker commit <container> ontouch:latest` to persist. Keep the Dockerfile in sync as you add things.
+- Stores VS Code server state in a per-user named volume (`ontouch-gpu-vscode-server-$USER`) — one volume per user on the machine, avoids conflicts on shared machines while keeping extensions persistent
 - Re-runs `pip install -e /ontouch` once on first container creation (`postCreateCommand`)
 
 To run the same image outside the devcontainer:
