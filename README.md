@@ -45,6 +45,13 @@ cd ontouch
 
 **Build:**
 
+The build fetches private GitHub repos via SSH forwarding. Before building, make sure your SSH agent is running and has your GitHub key loaded:
+
+```bash
+eval $(ssh-agent -s)
+ssh-add ~/.ssh/id_ed25519   # or id_rsa — whichever key is authorized on GitHub
+```
+
 ```bash
 DOCKER_BUILDKIT=1 docker build \
   --ssh default \
