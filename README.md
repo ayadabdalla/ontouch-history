@@ -74,7 +74,7 @@ Common values: `7.5` (Turing, RTX 20xx), `8.0` (A100), `8.6` (RTX 30xx), `8.9` (
 
 ### Devcontainer (VS Code)
 
-The devcontainer (`.devcontainer/devcontainer.json`) is the primary development workflow. Build the image first as shown above, then open the repo in VS Code and choose **Reopen in Container**. The container starts with `--gpus all` and the host render group added (group id `992` on Ubuntu — adjust `runArgs` if yours differs).
+The devcontainer (`.devcontainer/devcontainer.json`) is the primary development workflow. Build the image first as shown above, then open the repo in VS Code and choose **Reopen in Container**. The container starts with `--gpus all` and the host render group added (group id `992` on Ubuntu — adjust `runArgs` if yours differs). You can also add "--network=host" to route the host packets through docker.
 
 The devcontainer uses named Docker volumes so that `pip install` and VS Code extensions persist across container rebuilds:
 
