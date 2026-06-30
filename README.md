@@ -21,9 +21,9 @@ visualization/      Display-only utilities
 tests/              pytest suite mirroring module structure
 ```
 
-**Dependency direction (never reversed):**
+**Dependency direction:**
 ```
-touch/ ←→ hardware/cameras/
+touch/      hardware/cameras/
     ↑               ↑
 perception/     hardware/
     ↑               ↑
@@ -59,27 +59,22 @@ DOCKER_BUILDKIT=1 docker build \
   -f Dockerfile.ontouch.gpu .
 ```
 
-**Run (with GPU and camera/sensor access):**
+The image compiles several CUDA extensions (SAM-2 real-time, pytorch3d, kaolin). `TORCH_CUDA_ARCH_LIST` controls which GPU architecture they target and defaults to `8.9` (Ada Lovelace — RTX 40xx). Override it at build time for a different GPU:
 
 ```bash
-docker run --rm -it \
-  --gpus all \
-  --privileged \
-  --group-add render \
-  -v $(pwd):/ontouch \
-  -v /dev:/dev \
-  ontouch:latest bash
+# RTX 3090 / 30xx (Ampere sm_86)
+DOCKER_BUILDKIT=1 docker build --ssh default --build-arg TORCH_CUDA_ARCH_LIST="8.6" -t ontouch:latest -f Dockerfile.ontouch.gpu .
 ```
 
-The source tree is bind-mounted at `/ontouch` so edits on the host are reflected immediately inside the container. The venv at `/opt/ontouch` is separate from the bind-mount and is never shadowed.
+Common values: `7.5` (Turing, RTX 20xx), `8.0` (A100), `8.6` (RTX 30xx), `8.9` (RTX 40xx), `9.0` (H100). Semicolon-separated lists are accepted (`"8.6;8.9"`) but increase compile time.
 
-**Orbbec depth engine requires GPU render access** — pass `--group-add render` so the container can access `/dev/dri/renderD128`. Without it you get `retCode204 / Depth engine create and initialize failed`.
+**Run:** The primary workflow is the VS Code devcontainer — see [Devcontainer](#devcontainer-vs-code) below.
 
 `.dockerignore` excludes Python caches, virtual envs, data directories (`data/`, `runs/`), model weights, and recordings — mount large assets at runtime rather than baking them into the image.
 
 ### Devcontainer (VS Code)
 
-The devcontainer (`.devcontainer/devcontainer.json`) is the primary development workflow. It runs the GPU image (`ontouch:latest`) — build it first as shown above, then open the repo in VS Code and choose **Reopen in Container**. The container starts with `--gpus all` and the host render group added (group id `992` on Ubuntu — adjust `runArgs` if yours differs).
+The devcontainer (`.devcontainer/devcontainer.json`) is the primary development workflow. Build the image first as shown above, then open the repo in VS Code and choose **Reopen in Container**. The container starts with `--gpus all` and the host render group added (group id `992` on Ubuntu — adjust `runArgs` if yours differs).
 
 The devcontainer uses named Docker volumes so that `pip install` and VS Code extensions persist across container rebuilds:
 

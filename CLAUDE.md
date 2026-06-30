@@ -28,7 +28,7 @@ tests/              pytest suite mirroring module structure
 ## Dependency direction (strict — never reverse these)
 
 ```
-touch/ ←→ hardware/cameras/      (sibling domains, both independent)
+touch/      hardware/cameras/
     ↑               ↑
 perception/     hardware/
     ↑               ↑
