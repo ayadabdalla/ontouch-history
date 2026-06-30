@@ -505,7 +505,7 @@ def main():
     )
     args = p.parse_args()
 
-    output_dir = Path("/home/epon04yc/sparsh/outputs_sparsh")
+    output_dir = Path("/home/models/sparsh")
     checkpoints = sorted((output_dir / "checkpoints").glob("*.pth"))
     task_checkpoint = checkpoints[-1]
     encoder_checkpoint = output_dir / "checkpoints" / "dino_vitbase.ckpt"
