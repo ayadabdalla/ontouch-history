@@ -441,29 +441,14 @@ def build_random_sample_datasets(args):
     return Subset(ds_full, train_idx), Subset(ds_full, val_idx), Subset(ds_full, test_idx)
 
 
-# Update the main function to include wandb logging
-def main(args, cfg_path: str | None = None) -> dict:
+def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
+    """Core training loop — wandb must already be initialized before calling."""
     set_seed(args.seed)
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_name = args.get("run_name", None)
-    outdir = Path(args.outdir) / (f"{run_name}_{run_id}" if run_name else run_id)
-    ensure_dir(outdir)
-    # Save config
+
     with open(outdir / "hparams.json", "w") as f:
         json.dump(OmegaConf.to_container(args, resolve=True), f, indent=2)
-
-    # Initialize wandb
-    wandb.init(
-        group="touch_utn",
-        project="depth_to_touch",
-        config=OmegaConf.to_container(args, resolve=True),
-        name=outdir.name,
-        tags=["2026-02-16"],
-    )
     if cfg_path:
-        # Save the raw YAML config file to wandb
         wandb.save(cfg_path, policy="now")
 
     # Build datasets: frozen instance split when configured, legacy random otherwise
@@ -503,7 +488,7 @@ def main(args, cfg_path: str | None = None) -> dict:
     opt = torch.optim.AdamW(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
-    scaler = torch.cuda.amp.GradScaler(enabled=args.amp)
+    scaler = torch.amp.GradScaler(enabled=args.amp)
 
     best_val = float("inf")
 
@@ -642,9 +627,6 @@ def main(args, cfg_path: str | None = None) -> dict:
         limit=args.save_test_limit,
     )
 
-    # Finish wandb run
-    wandb.finish()
-
     return {
         "outdir": str(outdir),
         "best_val_l1": best_val,
@@ -654,6 +636,23 @@ def main(args, cfg_path: str | None = None) -> dict:
         "n_val": len(ds_val),
         "n_test": len(ds_test),
     }
+
+
+def main(args, cfg_path: str | None = None) -> dict:
+    run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    run_name = args.get("run_name", None)
+    outdir = Path(args.outdir) / (f"{run_name}_{run_id}" if run_name else run_id)
+    ensure_dir(outdir)
+    wandb.init(
+        group="touch_utn",
+        project="depth_to_touch",
+        config=OmegaConf.to_container(args, resolve=True),
+        name=outdir.name,
+        tags=["2026-06-25"],
+    )
+    result = _train_body(args, outdir, cfg_path)
+    wandb.finish()
+    return result
 
 
 if __name__ == "__main__":
