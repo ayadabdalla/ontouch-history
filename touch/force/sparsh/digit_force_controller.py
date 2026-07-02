@@ -1,7 +1,7 @@
 import io
 import time
 from collections import deque
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 import cv2
 import matplotlib.pyplot as plt
@@ -10,8 +10,11 @@ import torch
 from PIL import Image
 
 from touch.base import TactileSensorInterface
-from touch.force.sparsh.digit_inputs import SparshInputBuilder, compute_diff
-from touch.force.sparsh.force_estimator import SparshForceEstimator
+from touch.force.sparsh.digit_inputs_builder import SparshInputBuilder, compute_diff
+from touch.force.sparsh.digit_force_estimator import (
+    SparshForceEstimator,
+    SparshForceEstimatorProcess,
+)
 
 
 class SparshForceController:
@@ -24,7 +27,7 @@ class SparshForceController:
 
     def __init__(
         self,
-        force_model: SparshForceEstimator,
+        force_model: Union[SparshForceEstimator, SparshForceEstimatorProcess],
         sensors: List[SparshInputBuilder],
         robot=None,
         force_controller_parameters: Optional[dict] = None,
@@ -459,7 +462,7 @@ def demo(
     Returns:
         Configured SparshForceController (already running if run_model=True).
     """
-    force_model = SparshForceEstimator(
+    force_model = SparshForceEstimatorProcess(
         task_checkpoint=sparsh_cfg.task_checkpoint,
         encoder_checkpoint=sparsh_cfg.encoder_checkpoint,
         encoder_type=sparsh_cfg.get("encoder_type", "dino"),
@@ -510,7 +513,7 @@ def main():
     task_checkpoint = checkpoints[-1]
     encoder_checkpoint = output_dir / "checkpoints" / "dino_vitbase.ckpt"
 
-    force_model = SparshForceEstimator(
+    force_model = SparshForceEstimatorProcess(
         task_checkpoint=task_checkpoint,
         encoder_checkpoint=encoder_checkpoint,
     )

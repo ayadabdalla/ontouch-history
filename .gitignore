@@ -19,6 +19,7 @@
 *.onnx
 *.ply
 *.obj
+*.csv
 data/
 runs/
 

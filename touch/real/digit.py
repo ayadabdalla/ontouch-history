@@ -4,6 +4,7 @@ import hashlib
 import os
 import stat
 import subprocess
+import threading
 import time
 import traceback
 from typing import Optional, Tuple
@@ -25,6 +26,32 @@ _RECONNECT_BASE_DELAY = 0.5
 _RECONNECT_MAX_DELAY  = 5.0
 _STALE_WINDOW_SEC     = 1.0
 _FRAME_NONE_BUDGET    = 5
+_CAP_WAIT_TIMEOUT_SEC = 5.0
+_ROLL_SHIFT_TOL_ROWS  = 4     # row-profile shift beyond this → frame considered rolled
+_ROLL_BUDGET          = 3     # consecutive rolled frames before stream reinit
+_ROLL_REF_EMA         = 0.02  # reference profile update rate on good frames
+
+
+def _row_profile(frame: np.ndarray) -> np.ndarray:
+    """Mean intensity per image row — a cheap 1-D signature of the frame layout."""
+    return frame.mean(axis=(1, 2)).astype(np.float32)
+
+
+def _circular_row_shift(profile: np.ndarray, ref: np.ndarray) -> int:
+    """Circular row shift that best aligns profile to ref (FFT cross-correlation).
+
+    A corrupted ("rolled") frame is the same image circularly shifted by the
+    number of bytes lost on the USB stream — its row profile matches the
+    reference at a nonzero shift. Genuine gel contact changes the profile
+    locally but keeps the best alignment at shift 0.
+    """
+    a = profile - profile.mean()
+    b = ref - ref.mean()
+    corr = np.fft.irfft(np.fft.rfft(a) * np.conj(np.fft.rfft(b)), n=len(a))
+    shift = int(np.argmax(corr))
+    if shift > len(a) // 2:
+        shift -= len(a)
+    return shift
 
 
 def _fingerprint(frame: np.ndarray) -> str:
@@ -42,6 +69,15 @@ class DigitSensor(TactileSensorInterface):
     DIGIT tactile sensor driver with auto-reconnect and stale-frame detection.
 
     Call connect() before use. Reconnects automatically on USB drop or stuck stream.
+
+    Capture runs on a dedicated background thread that drains the camera at its
+    native frame rate; get_frame() just returns whatever that thread most recently
+    captured. This decouples acquisition from the caller — a slow consumer (e.g.
+    one running GPU model inference between reads) would otherwise let frames pile
+    up in the V4L2 buffer faster than it consumes them, and since DIGIT streams raw
+    (non-MJPEG) frames with no per-frame resync marker, a backlog that grows enough
+    to drop/corrupt a packet shows up as the image rolling rather than a clean stale
+    frame. Mirrors the capture/publish split in touch/real/scripts/digit_zmq_server.py.
     """
 
     def __init__(
@@ -50,15 +86,18 @@ class DigitSensor(TactileSensorInterface):
         name: Optional[str] = None,
         preprocessing: Optional[PreprocessingInterface] = None,
         intensity_rgb: Optional[Tuple[int, int, int]] = None,
+        capture_cpu: Optional[int] = None,
+        fps: Optional[int] = None,
+        detect_roll: bool = True,
     ) -> None:
         super().__init__(preprocessing=preprocessing)
         self._serial = serial
         self._name = name or serial
         self._digit: Optional[Digit] = None
-        self._last_fp: Optional[str] = None
-        self._last_change_t: float = 0.0
-        self._none_budget: int = _FRAME_NONE_BUDGET
         self._intensity_rgb: Optional[Tuple[int, int, int]] = intensity_rgb
+        self._capture_cpu = capture_cpu
+        self._fps = fps
+        self._detect_roll = detect_roll
         self._udev_ctx = None
         if _HAS_PYUDEV:
             try:
@@ -66,12 +105,29 @@ class DigitSensor(TactileSensorInterface):
             except Exception:
                 pass
 
+        # Capture cache: _capture_loop writes here; _get_raw_frame reads it.
+        self._cap_frame: Optional[np.ndarray] = None
+        self._cap_cond = threading.Condition()
+        self._running = False
+        self._cap_thread: Optional[threading.Thread] = None
+
     # ── TactileSensorInterface ────────────────────────────────────────────────
 
     def connect(self) -> None:
         self._reconnect_with_backoff()
+        self._running = True
+        self._cap_thread = threading.Thread(
+            target=self._capture_loop, daemon=True, name=f"digit-cap-{self._name}"
+        )
+        self._cap_thread.start()
 
     def disconnect(self) -> None:
+        self._running = False
+        with self._cap_cond:
+            self._cap_cond.notify_all()
+        if self._cap_thread is not None:
+            self._cap_thread.join(timeout=2.0)
+            self._cap_thread = None
         if self._digit is not None:
             try:
                 self._digit.disconnect()
@@ -80,42 +136,109 @@ class DigitSensor(TactileSensorInterface):
             self._digit = None
 
     def _get_raw_frame(self) -> Optional[np.ndarray]:
-        if self._digit is None:
+        if self._cap_thread is None:
             raise RuntimeError("DigitSensor not connected. Call connect() first.")
+        with self._cap_cond:
+            if self._cap_frame is None:
+                self._cap_cond.wait(timeout=_CAP_WAIT_TIMEOUT_SEC)
+            return self._cap_frame
 
-        try:
-            frame = self._digit.get_frame()
+    def _capture_loop(self) -> None:
+        """Drain the camera at full rate; always keep the latest raw frame.
+
+        Owns all fault detection (None frames, a stuck/unchanged stream) and
+        reconnect handling itself, since it's the sole reader of self._digit —
+        the caller only ever sees the cached frame, never a transient error.
+        """
+        if self._capture_cpu is not None:
+            # Pin this thread to a reserved core: DIGIT's raw stream corrupts
+            # (rolls) when capture is scheduled late under machine-wide CPU
+            # load. Only effective if the rest of the process is kept OFF
+            # that core (set the process affinity to the complement before
+            # constructing the sensor, so worker/OMP threads inherit it).
+            try:
+                os.sched_setaffinity(0, {self._capture_cpu})
+                print(f"[{self._name}] Capture thread pinned to CPU {self._capture_cpu}")
+            except OSError as e:
+                print(f"[{self._name}] Could not pin capture thread to CPU {self._capture_cpu}: {e}")
+
+        none_budget = _FRAME_NONE_BUDGET
+        last_fp: Optional[str] = None
+        last_change_t = time.monotonic()
+        roll_ref: Optional[np.ndarray] = None
+        rolled = 0
+
+        def _reset_fault_state():
+            nonlocal none_budget, last_fp, last_change_t, roll_ref, rolled
+            none_budget, last_fp, last_change_t = _FRAME_NONE_BUDGET, None, time.monotonic()
+            roll_ref, rolled = None, 0
+
+        while self._running:
+            try:
+                frame = self._digit.get_frame()
+            except Exception:
+                print(f"[{self._name}] Capture error; attempting reconnect…")
+                traceback.print_exc()
+                self.disconnect_and_reconnect()
+                _reset_fault_state()
+                continue
+
             if frame is None:
-                self._none_budget -= 1
-                if self._none_budget <= 0:
-                    raise RuntimeError("Too many consecutive None frames")
-                return None
-            self._none_budget = _FRAME_NONE_BUDGET
+                none_budget -= 1
+                if none_budget <= 0:
+                    print(f"[{self._name}] Too many consecutive None frames; reconnecting…")
+                    self.disconnect_and_reconnect()
+                    _reset_fault_state()
+                continue
+            none_budget = _FRAME_NONE_BUDGET
 
             fp = _fingerprint(frame)
             now = time.monotonic()
-            if fp != self._last_fp:
-                self._last_fp = fp
-                self._last_change_t = now
-            elif (now - self._last_change_t) > _STALE_WINDOW_SEC:
-                raise RuntimeError("Stale frame stream (unchanged for window)")
-            return frame
+            if fp != last_fp:
+                last_fp, last_change_t = fp, now
+            elif (now - last_change_t) > _STALE_WINDOW_SEC:
+                print(f"[{self._name}] Stale frame stream; reconnecting…")
+                self.disconnect_and_reconnect()
+                _reset_fault_state()
+                continue
 
-        except Exception:
-            print(f"[{self._name}] Stream error; attempting reconnect…")
-            traceback.print_exc()
-            self.disconnect()
-            self._reconnect_with_backoff()
+            if self._detect_roll:
+                profile = _row_profile(frame)
+                if roll_ref is None:
+                    roll_ref = profile
+                else:
+                    shift = _circular_row_shift(profile, roll_ref)
+                    if abs(shift) > _ROLL_SHIFT_TOL_ROWS:
+                        rolled += 1
+                        if rolled >= _ROLL_BUDGET:
+                            print(f"[{self._name}] Rolled stream detected "
+                                  f"(row shift {shift}); reinitializing…")
+                            self.disconnect_and_reconnect()
+                            _reset_fault_state()
+                        # Never publish suspect frames — consumers keep the
+                        # last good one until the stream is clean again.
+                        continue
+                    rolled = 0
+                    roll_ref = (1.0 - _ROLL_REF_EMA) * roll_ref + _ROLL_REF_EMA * profile
+
+            with self._cap_cond:
+                self._cap_frame = frame
+                self._cap_cond.notify_all()
+
+    def disconnect_and_reconnect(self) -> None:
+        """Tear down and rebuild the DIGIT connection in place.
+
+        Called from the capture thread on stream faults — reuses the same
+        Digit/VideoCapture teardown as disconnect(), but without stopping the
+        capture loop itself (self._running stays True).
+        """
+        if self._digit is not None:
             try:
-                frame = self._digit.get_frame()
-                if frame is not None:
-                    self._last_fp = _fingerprint(frame)
-                    self._last_change_t = time.monotonic()
-                    self._none_budget = _FRAME_NONE_BUDGET
-                return frame
+                self._digit.disconnect()
             except Exception:
-                traceback.print_exc()
-                return None
+                pass
+            self._digit = None
+        self._reconnect_with_backoff()
 
     def get_serial(self) -> str:
         return self._serial
@@ -192,24 +315,51 @@ class DigitSensor(TactileSensorInterface):
                 return True
         return False
 
-    def _minimize_capture_latency(self) -> None:
-        """Minimize V4L2 buffer latency so get_frame() returns the freshest frame.
+    @staticmethod
+    def _fourcc_str(cap) -> str:
+        code = int(cap.get(cv2.CAP_PROP_FOURCC))
+        chars = "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4)).strip()
+        return chars or "?"
 
-        Two-pronged approach:
-        1. Try to shrink the V4L2 buffer to 1 frame via CAP_PROP_BUFFERSIZE — best
-           effort, V4L2 often ignores this when set after open().
-        2. Unconditionally drain whatever is currently buffered by grabbing and
-           discarding up to 8 frames — eliminates any stale frames accumulated
-           since the device was opened, regardless of whether (1) worked.
+    def _request_mjpeg(self) -> None:
+        """Ask the driver for MJPEG framing instead of whatever it defaulted to.
+
+        digit_interface never sets CAP_PROP_FOURCC, so the V4L2 backend picks
+        its own default — commonly raw YUYV for cheap UVC modules. Raw frames
+        have no per-frame resync marker: a USB transfer serviced a moment late
+        (e.g. while this process is busy running GPU inference) can shift
+        pixel bytes across the frame instead of just dropping it, which shows
+        up as the image rolling. MJPEG frames are self-contained (SOI/EOI
+        markers), so the same lateness just fails one frame's decode instead
+        of corrupting alignment. Best-effort — if the sensor doesn't support
+        MJPEG the .set() is a no-op and the format stays whatever it was.
         """
         cap = getattr(self._digit, "_Digit__dev", None)
         if cap is None:
             return
+        before = self._fourcc_str(cap)
         try:
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         except Exception:
             pass
-        # Drain stale frames regardless of whether the buffer-size set worked.
+        after = self._fourcc_str(cap)
+        print(f"[{self._name}] Pixel format: {before} -> {after}")
+
+    def _minimize_capture_latency(self) -> None:
+        """Discard whatever the driver buffered before we started reading.
+
+        Deliberately does NOT shrink CAP_PROP_BUFFERSIZE to 1: with only one
+        V4L2 buffer, the driver's DMA write into the next frame can race a
+        concurrent read of that same buffer, tearing the image — it looks
+        like the frame rolling rather than a clean stale frame, and gets more
+        likely the faster reads happen (exactly what the background capture
+        thread does). Leaving the driver's default buffer depth avoids the
+        race; the background capture loop reading continuously is what keeps
+        get_frame() fresh instead.
+        """
+        cap = getattr(self._digit, "_Digit__dev", None)
+        if cap is None:
+            return
         # grab() fetches the next kernel buffer slot without decoding — cheap.
         for _ in range(8):
             cap.grab()
@@ -225,12 +375,15 @@ class DigitSensor(TactileSensorInterface):
                     continue
                 self._digit = self._make_digit()
                 self._digit.connect()
+                if self._fps is not None:
+                    # Lower fps halves the isochronous USB traffic — more
+                    # timing slack per frame, fewer packet drops under load.
+                    self._digit.set_fps(self._fps)
+                    print(f"[{self._name}] Stream FPS set to {self._fps}")
+                self._request_mjpeg()
                 self._minimize_capture_latency()
                 if self._intensity_rgb is not None:
                     self._digit.set_intensity_rgb(*self._intensity_rgb)
-                self._last_fp = None
-                self._last_change_t = time.monotonic()
-                self._none_budget = _FRAME_NONE_BUDGET
                 print(f"[{self._name}] Connected (attempt {attempt}).")
                 return
             except Exception as e:

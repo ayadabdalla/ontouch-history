@@ -15,9 +15,9 @@ import argparse
 from pathlib import Path
 
 from hardware.robot.franka_rpc_client import FrankaRPCClient
-from touch.force.sparsh.digit_inputs import SparshInputBuilder
-from touch.force.sparsh.digit_force_estimation import SparshForceController
-from touch.force.sparsh.force_estimator import SparshForceEstimator
+from touch.force.sparsh.digit_inputs_builder import SparshInputBuilder
+from touch.force.sparsh.digit_force_controller import SparshForceController
+from touch.force.sparsh.digit_force_estimator import SparshForceEstimatorProcess
 from touch.real.digit import DigitSensor
 
 CKPT_DIR = Path("/models/sparsh/checkpoints")
@@ -83,7 +83,7 @@ def main():
         print(f"  Sensor {i} connected — serial: {s.get_serial()}")
 
     print("\nLoading Sparsh model ...")
-    force_model = SparshForceEstimator(
+    force_model = SparshForceEstimatorProcess(
         task_checkpoint=task_checkpoint,
         encoder_checkpoint=encoder_checkpoint,
     )
@@ -111,6 +111,7 @@ def main():
     finally:
         for s in digit_sensors:
             s.disconnect()
+        force_model.close()
 
 
 if __name__ == "__main__":

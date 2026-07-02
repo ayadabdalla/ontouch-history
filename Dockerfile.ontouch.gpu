@@ -31,7 +31,8 @@ RUN apt-get update && apt-get install -y \
     liblz4-dev \
     libgl1-mesa-dev libglib2.0-0 \
     libsm6 libxrender1 libxext6 \
-    libosmesa6-dev libgomp1
+    libosmesa6-dev libgomp1 \
+    libusb-1.0-0 libudev1
 
 # Accept GitHub SSH host key system-wide so all users (incl. vscode) can reach it
 RUN ssh-keyscan github.com >> /etc/ssh/ssh_known_hosts

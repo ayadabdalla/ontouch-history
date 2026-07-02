@@ -82,6 +82,11 @@ The devcontainer uses named Docker volumes so that VS Code extensions persist ac
 
 The `mounts` array bind-mounts machine-specific dataset drives (e.g. `/d2t_data`) — edit those paths for your machine.
 
+After running the container, run the following command:
+- `sudo chown -R vscode:vscode /opt/ontouch/`
+then
+- `pip install -e .` in `/ontouch`
+
 ---
 
 ## Troubleshooting
