@@ -14,7 +14,7 @@ cameras_info = {
     # "D435_0": "243522070364",
     "D435_1": "244222071045",
     # "D435_2": "243522070385",
-    # "D405": "218622278131"
+    "D405": "218622278131"
 }
 config ={
     "width": 640,
@@ -33,6 +33,9 @@ while True:
     for camera_name in cameras.keys():
         color, depth, depth_scale = cameras[camera_name].get_aligned_rgbd()
         # convert to rgb
+        if color is None:
+            continue
+
         color = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
         cv2.imshow("depth", depth)
         cv2.imshow("color", color)

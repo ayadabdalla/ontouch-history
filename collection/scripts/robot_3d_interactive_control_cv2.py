@@ -373,7 +373,7 @@ class RobotInteractiveController:
                 print(f"Initialized {len(self.pose_reconstructors)} pose trackers successfully")
 
             # Initialize force controller
-            from touch.force.sparsh.digit_force_estimation import (
+            from touch.force.sparsh.digit_force_controller import (
                 demo,
             )  # Initialize sparsh-based force controller
 

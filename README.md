@@ -74,38 +74,30 @@ Common values: `7.5` (Turing, RTX 20xx), `8.0` (A100), `8.6` (RTX 30xx), `8.9` (
 
 ### Devcontainer (VS Code)
 
-The devcontainer (`.devcontainer/devcontainer.json`) is the primary development workflow. Build the image first as shown above, then open the repo in VS Code and choose **Reopen in Container**. The container starts with `--gpus all` and the host render group added (group id `992` on Ubuntu — adjust `runArgs` if yours differs).
+The devcontainer (`.devcontainer/devcontainer.json`) is the primary development workflow. Build the image first as shown above, then open the repo in VS Code and choose **Reopen in Container**. The container starts with `--gpus all` and the host render group added (group id `992` on Ubuntu — adjust `runArgs` if yours differs). You can also add "--network=host" to route the host packets through docker.
 
-The devcontainer uses named Docker volumes so that `pip install` and VS Code extensions persist across container rebuilds:
+The devcontainer uses named Docker volumes so that VS Code extensions persist across container rebuilds:
 
-- `ontouch-gpu-venv` → `/opt/ontouch` (the Python venv)
 - `ontouch-gpu-vscode-server` → `~/.vscode-server` (VS Code extensions)
 
-**When you change `requirements_gpu.txt` and rebuild the image**, the named volume still holds the old venv. Reset it before rebuilding so Docker re-seeds it from the new image:
+The `mounts` array bind-mounts machine-specific dataset drives (e.g. `/d2t_data`) — edit those paths for your machine.
 
-```bash
-# Run on the host, not inside the container
-DOCKER_BUILDKIT=1 docker build --ssh default -t ontouch:latest -f Dockerfile.ontouch.gpu . \
-  && docker volume rm ontouch-gpu-venv
-```
-
-Then rebuild the container in VS Code (**Dev Containers: Rebuild Container**).
-
-The `mounts` array also bind-mounts machine-specific dataset drives (e.g. `/d2t_data`) — edit those paths for your machine.
-
-A CPU-only `Dockerfile.ontouch.cpu` exists but is not wired to the devcontainer, and its `requirements-cpu.txt` is not checked in — the GPU image is the supported path.
+After running the container, run the following command:
+- `sudo chown -R vscode:vscode /opt/ontouch/`
+then
+- `pip install -e .` in `/ontouch`
 
 ---
 
 ## Troubleshooting
 
-### CPU container — GUI windows not opening (X forwarding)
+### GUI windows not opening (X forwarding)
 
 Run `xhost +local:docker` on the host to allow the container to connect to the X server.
 
-### Exposing the DIGIT RPC server from a Docker container to the host
+### Exposing servers from a Docker container to the host
 
-If `digit_rpc_server.py` is running inside a container, forward the port to the host with `socat` (run on the host):
+If the server is running inside a container, forward the port to the host with `socat` (run on the host):
 
 ```bash
 socat TCP-LISTEN:9100,fork TCP:172.17.0.2:9100 &

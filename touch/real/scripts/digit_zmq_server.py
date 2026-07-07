@@ -50,8 +50,9 @@ class DigitZMQServer:
     def __init__(self, serial: str, host: str = _DEFAULT_HOST,
                  pub_port: int = _DEFAULT_PORT,
                  intensity_rgb=None,
-                 jpeg_quality: int = _DEFAULT_JPEG_QUALITY) -> None:
-        self._sensor = DigitSensor(serial=serial, intensity_rgb=intensity_rgb)
+                 jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+                 fps=None) -> None:
+        self._sensor = DigitSensor(serial=serial, intensity_rgb=intensity_rgb, fps=fps)
         self._jpeg_quality = jpeg_quality
         self._host = host
         self._pub_port = pub_port
@@ -207,6 +208,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--intensity-g", type=int, metavar="0-15")
     p.add_argument("--intensity-b", type=int, metavar="0-15")
     p.add_argument("--jpeg-quality", type=int, default=_DEFAULT_JPEG_QUALITY, metavar="1-100")
+    p.add_argument("--fps", type=int, choices=[30, 60],
+                   help="Stream frame rate (QVGA supports 60 and 30; default 60)")
     return p
 
 
@@ -224,6 +227,7 @@ def main() -> None:
         pub_port=args.port,
         intensity_rgb=intensity_rgb,
         jpeg_quality=args.jpeg_quality,
+        fps=args.fps,
     )
     server.start()
 

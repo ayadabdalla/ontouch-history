@@ -37,7 +37,7 @@ from perception.threed.rgbd_object_pose_estimator import RGBDObjectPoseEstimator
 from core.pointcloud import make_o3d_intrinsics
 
 # Force controller from sparsh
-from touch.force.sparsh.digit_force_estimation import demo as create_force_controller
+from touch.force.sparsh.digit_force_controller import demo as create_force_controller
 
 # DIGIT sensors
 from touch.real.digit import DigitSensor
