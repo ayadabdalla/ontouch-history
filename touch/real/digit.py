@@ -32,9 +32,15 @@ _ROLL_BUDGET          = 3     # consecutive rolled frames before stream reinit
 _ROLL_REF_EMA         = 0.02  # reference profile update rate on good frames
 
 
-def _row_profile(frame: np.ndarray) -> np.ndarray:
-    """Mean intensity per image row — a cheap 1-D signature of the frame layout."""
-    return frame.mean(axis=(1, 2)).astype(np.float32)
+def _axis_profiles(frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Mean intensity per row and per column — cheap 1-D signatures of the frame layout.
+
+    Both axes are needed: digit_interface delivers portrait-transposed frames,
+    so a native scan-line slip on the USB stream appears as a shift along the
+    delivered frame's columns, not its rows.
+    """
+    return (frame.mean(axis=(1, 2)).astype(np.float32),
+            frame.mean(axis=(0, 2)).astype(np.float32))
 
 
 def _circular_row_shift(profile: np.ndarray, ref: np.ndarray) -> int:
@@ -165,7 +171,7 @@ class DigitSensor(TactileSensorInterface):
         none_budget = _FRAME_NONE_BUDGET
         last_fp: Optional[str] = None
         last_change_t = time.monotonic()
-        roll_ref: Optional[np.ndarray] = None
+        roll_ref: Optional[Tuple[np.ndarray, np.ndarray]] = None
         rolled = 0
 
         def _reset_fault_state():
@@ -203,23 +209,25 @@ class DigitSensor(TactileSensorInterface):
                 continue
 
             if self._detect_roll:
-                profile = _row_profile(frame)
+                profiles = _axis_profiles(frame)
                 if roll_ref is None:
-                    roll_ref = profile
+                    roll_ref = profiles
                 else:
-                    shift = _circular_row_shift(profile, roll_ref)
+                    shift = max((_circular_row_shift(p, r)
+                                 for p, r in zip(profiles, roll_ref)), key=abs)
                     if abs(shift) > _ROLL_SHIFT_TOL_ROWS:
                         rolled += 1
                         if rolled >= _ROLL_BUDGET:
                             print(f"[{self._name}] Rolled stream detected "
-                                  f"(row shift {shift}); reinitializing…")
+                                  f"(shift {shift}); reinitializing…")
                             self.disconnect_and_reconnect()
                             _reset_fault_state()
                         # Never publish suspect frames — consumers keep the
                         # last good one until the stream is clean again.
                         continue
                     rolled = 0
-                    roll_ref = (1.0 - _ROLL_REF_EMA) * roll_ref + _ROLL_REF_EMA * profile
+                    roll_ref = tuple((1.0 - _ROLL_REF_EMA) * r + _ROLL_REF_EMA * p
+                                     for p, r in zip(profiles, roll_ref))
 
             with self._cap_cond:
                 self._cap_frame = frame
