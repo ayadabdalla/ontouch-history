@@ -31,7 +31,8 @@ RUN apt-get update && apt-get install -y \
     liblz4-dev \
     libgl1-mesa-dev libglib2.0-0 \
     libsm6 libxrender1 libxext6 \
-    libosmesa6-dev libgomp1
+    libosmesa6-dev libgomp1 \
+    libeigen3-dev libboost-system-dev libboost-program-options-dev
 
 # Accept GitHub SSH host key system-wide so all users (incl. vscode) can reach it
 RUN ssh-keyscan github.com >> /etc/ssh/ssh_known_hosts
@@ -142,6 +143,30 @@ RUN pip install spconv-cu126 \
 # Pinned to latest stable 4.x to avoid 5.x API breaks in other packages (sparsh etc.).
 # requirements_gpu.txt is updated to match.
 RUN pip install "transformers==4.57.6"
+
+# FoundationPose (6D pose estimation/tracking, model-based path only).
+# - nvdiffrast: rasterizer (CUDA kernels JIT-compile at first use).
+# - Repo installed via a .pth file (flat top-level modules: estimater, Utils);
+#   only the mycpp pybind extension needs building (pure C++: eigen + boost +
+#   pybind11, no CUDA). bundlesdf/mycuda is NOT built — model-free NeRF only.
+# - Network weights are NOT baked in. Download once to the mounted data drive
+#   and symlink (perception/threed/foundationpose_pose_estimator.py expects
+#   <repo>/weights/):
+#     gdown --folder https://drive.google.com/drive/folders/1DFezOAD0oD1BblsXVxqDsl8fj0qzB82i \
+#       -O /d2t_data/models/foundationpose/weights
+#     ln -s /d2t_data/models/foundationpose/weights /opt/ontouch/src/FoundationPose/weights
+RUN pip install --no-build-isolation "git+https://github.com/NVlabs/nvdiffrast.git" \
+    && pip install --no-deps ruamel.yaml ruamel.yaml.clib transformations warp-lang \
+       pyOpenGL-accelerate scikit-image gdown beautifulsoup4 filelock
+RUN git clone https://github.com/NVlabs/FoundationPose.git /opt/ontouch/src/FoundationPose \
+    && cd /opt/ontouch/src/FoundationPose \
+    && git checkout a1b694b83e633c2cb6115b9063d940a687759392 \
+    && mkdir -p mycpp/build && cd mycpp/build \
+    && cmake .. -DCMAKE_BUILD_TYPE=Release \
+         -Dpybind11_DIR="$(python -c 'import pybind11; print(pybind11.get_cmake_dir())')" \
+         -DPYTHON_EXECUTABLE=/opt/ontouch/bin/python \
+    && cmake --build . -j"$(nproc)" \
+    && echo /opt/ontouch/src/FoundationPose > "$(python -c 'import site; print(site.getsitepackages()[0])')/foundationpose.pth"
 
 # ── Copy source last so pip layers above stay cached on code-only changes ─────
 COPY --chown=$USERNAME:$USERNAME . /ontouch

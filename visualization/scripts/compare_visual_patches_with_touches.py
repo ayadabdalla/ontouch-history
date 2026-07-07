@@ -111,6 +111,7 @@ def show_samples(rgb_left, rgb_right, depths_left, depths_right,
                  digit_left, digit_right,
                  L_idx, R_idx,
                  rotate_cam_180=True, rotate_depth_180=True,
+                 flip_x_sides=(),
                  max_show=10,
                  require_both=False):
     """
@@ -134,6 +135,9 @@ def show_samples(rgb_left, rgb_right, depths_left, depths_right,
             L = cv2.flip(L, 0)
         if rotate_depth_180:
             Ld = cv2.flip(Ld, 0)
+        if "left" in flip_x_sides:
+            L = cv2.flip(L, 1)
+            Ld = cv2.flip(Ld, 1)
         D_left = to_bgr(digit_left[i])
         L, Ld, D_left = [resize_to(x, W_L, H_L) for x in (L, Ld, D_left)]
         top = cv2.hconcat([L, Ld, D_left])
@@ -145,6 +149,9 @@ def show_samples(rgb_left, rgb_right, depths_left, depths_right,
             R = cv2.flip(R, 0)
         if rotate_depth_180:
             Rd = cv2.flip(Rd, 0)
+        if "right" in flip_x_sides:
+            R = cv2.flip(R, 1)
+            Rd = cv2.flip(Rd, 1)
         D_right = to_bgr(digit_right[i])
         R, Rd, D_right = [resize_to(x, W_R, H_R) for x in (R, Rd, D_right)]
         bottom = cv2.hconcat([R, Rd, D_right])
@@ -307,12 +314,13 @@ def process_recording(cam_folder: str, cfg):
                  digit_right_frames_images,
                  L_idx, R_idx,
                  rotate_cam_180=True, rotate_depth_180=True,
+                 flip_x_sides=tuple(cfg.get("flip_x_sides", []) or []),
                  max_show=cfg.get("max_show", 10),
                  require_both=True)
 
 
 # ========== main ==========
-config_path = Path(__file__).parent.parent / "conf" / "data_visualizer.yaml"
+config_path = Path(__file__).parent.parent / "cfg" / "data_visualizer.yaml"
 cfg = OmegaConf.load(config_path)
 
 cam_folders = find_cam_folders(cfg.base)

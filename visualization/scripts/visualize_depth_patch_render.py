@@ -126,10 +126,20 @@ def build_panel(render_out, cam_names, overview_bgr, traj_idx, n_traj, fitness):
 
 
 def main():
-    config_path = Path(__file__).parent.parent / "conf" / "data_visualizer.yaml"
+    config_path = Path(__file__).parent.parent / "cfg" / "data_visualizer.yaml"
     args = OmegaConf.load(config_path)
 
+    # base may be the extracted recording dir itself or an instance dir
+    # containing one (the other viz scripts take the instance dir).
     recording_dir = args.base
+    if not os.path.isdir(os.path.join(recording_dir, "threed_object")):
+        candidates = sorted(
+            d for d in Path(recording_dir).iterdir()
+            if d.is_dir() and d.name.startswith("extracted_recording")
+        )
+        if candidates:
+            recording_dir = str(candidates[-1])
+            print(f"[viz] base is an instance dir; using recording {recording_dir}")
     xml_path      = args.xml_path
 
     threed_dir  = os.path.join(recording_dir, "threed_object")

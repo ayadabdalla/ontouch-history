@@ -147,7 +147,7 @@ Pre-registered keys (lazy-loaded, silently skipped if deps missing):
 - Cameras: `camera.orbbec`, `camera.realsense`
 - Sensors: `sensor.digit`, `sensor.digit.remote`
 - Segmentation: `seg.sam2`, `seg.sam3`
-- 3D reconstruction/pose: `recon.icp`, `recon.sam3d`
+- 3D reconstruction/pose: `recon.icp`, `recon.sam3d`, `recon.foundationpose`
 - Pose tracking: `track.icp`
 - Feature matching: `match.roma`, `match.cotracker`
 - Preprocessing: `prep.bg_sub`, `prep.normalize`, `prep.deformation`, `prep.force_cal`, `prep.field_norm`
@@ -231,15 +231,19 @@ perception/segmentation/
   sam3.py                               SAM3Segmentator (StreamingSegmenterInterface)
   scripts/                              run_sam2_offline.py, run_sam3_offline.py (README in scripts/)
 perception/threed/
+  recording_io.py                       shared offline-tracking I/O: recording discovery, depth/mask/metadata
+                                          loaders, threed_object.npy writer (used by ICP + FoundationPose scripts)
   icp_tracker.py                        OnlinePoseTracker (PoseTrackerInterface base),
                                           SingleObjectPoseTracker (concrete, FPFH global init + ICP)
   rgbd_object_pose_estimator.py         RGBDObjectPoseEstimator (ObjectPoseInterface — wraps ICP tracker)
   sam3d_pose_estimator.py               SAM3DPoseEstimator (ObjectPoseInterface — calls SAM3D external pipeline)
+  foundationpose_pose_estimator.py      FoundationPoseEstimator (ObjectPoseInterface — NVIDIA FoundationPose
+                                          render-and-compare; hybrid register/track, frame-local quality gate)
   static_object_reconstructor.py        StaticObjectReconstructor (multi-view RGBD → mesh, no ABC)
   o3d_utils.py                          ContinuousO3DViewer, pick_reference_indices
   sam3d_utils.py                        SAM3D helper utilities
-  scripts/                              icp_track_recordings, measure_object, reconstruct_object_multiview,
-                                          record_conical_scan
+  scripts/                              icp_track_recordings, threed_foundationpose_track_object_offline,
+                                          measure_object, reconstruct_object_multiview, record_conical_scan
   scripts/sam3d/                        sam3d_* batch scripts (infer, export, merge variants)
 perception/feature_matching/
   roma.py                               RoMaMatcher (FeatureMatcherInterface — pairwise use)
@@ -332,6 +336,8 @@ tests/test_perception/                  Perception ABC implementation tests
 - **Remote DIGIT via ZMQ** — `RemoteDigitSensor` (`digit_zmq_client.py`) is a drop-in replacement for `DigitSensor` for deployments where the sensor is on a different machine. The server (`digit_zmq_server.py`) runs on the USB-connected host and publishes frames over ZMQ PUB; the client subscribes with ZMQ SUB. Control (ping, get_serial, set_intensity) uses a ZMQ REQ/REP pair on `port+1`. Both satisfy `TactileSensorInterface`. Registry key: `sensor.digit.remote`.
 - **Remote DIGIT uses ZMQ PUB/SUB with CONFLATE=1** — the server's stream thread captures frames and publishes multipart messages `[b"digit", seq_u32_BE, jpeg_bytes]` directly; no polling, no backpressure mechanism needed. The client SUB socket sets `CONFLATE=1` so only the freshest frame is kept in the receive buffer — a slow consumer always gets the latest frame, never a stale backlog. The background sub thread calls `poll(timeout=200)` then `recv_multipart()`, decodes JPEG into the frame cache, and exits when `_running` clears. `get_frame()` reads the cache — latency is the JPEG encode + network transit, not a round trip. Multiple clients can subscribe simultaneously at no extra server cost.
 - **Sparsh force estimation** — `SparshForceEstimator` (`force_estimator.py`) wraps the Sparsh ForceFieldModule; `SparshForceController` (`digit_force_estimation.py`) runs multi-sensor PD control on top of it. These are separate classes — load the estimator once, pass it to the controller.
+- **FoundationPose is the preferred offline 6D tracker** (`recon.foundationpose`) — `FoundationPoseEstimator` (`perception/threed/foundationpose_pose_estimator.py`) wraps NVIDIA FoundationPose (installed at `/opt/ontouch/src/FoundationPose` via a `.pth` file; weights symlinked from `/d2t_data/models/foundationpose/weights`). Hybrid lifecycle: `register()` from a SAM mask, `track_one()` per frame, re-register when the frame-local quality gate trips (depth-residual `fitness`/`icp_rmse` + rendered-mask `mask_iou`; no temporal-smoothness gate — the robot moves abruptly). The offline batch script (`threed_foundationpose_track_object_offline.py` + `cfg/foundationpose_track_recordings.yaml`) writes the same NPZ/`threed_object.npy` contract as the ICP script, backing up an existing `threed_object.npy` to `threed_object_icp_backup.npy` first. The old ICP script remains for comparison; shared loaders live in `perception/threed/recording_io.py`.
+- **SAM3D meshes are NOT metric** despite the "scale baked into vertices" convention — e.g. strawberry_0's mesh needed ×1.77–1.82 correction (this is what the ICP tracker's PCA-scale step silently compensated). The FoundationPose script estimates an isotropic scale once per recording (robust PCA extent of the masked depth cloud vs. mesh extent, ref camera `scale_ref_camera`), hands FP the **centred, scale-corrected** mesh, and emits `pca_scale_matrix = s·I`, `mesh_scale_scalar = 1.0` — downstream `_make_scaled_mesh_obj` reconstructs exactly the mesh FP used, and the SVD orthonormalization in `load_threed_object_poses` is a no-op on FP's already-rigid rotations.
 - **Robot RPC client is endpoint-configurable** — `FrankaRPCClient` (`hardware/robot/franka_rpc_client.py`) resolves its URL as: explicit `server_url` arg > `ONTOUCH_ROBOT_URL` env var > `DEFAULT_ROBOT_URL` (`http://10.42.0.175:9000/RPC2`). Set `ONTOUCH_ROBOT_URL` to re-point the client (e.g. from inside the dev container) without editing code. The server (`scripts/franka_rpc_server.py`, runs on the FCI host, imports `pylibfranka`) binds `0.0.0.0` — for cross-machine/container access its container must **publish** the port (`docker run -p 9000:9000` or `--network=host`); a `0.0.0.0` bind alone is invisible outside the robot container. From the dev container, egress to the robot LAN works via bridge NAT (a closed port shows as a connect timeout, not "network unreachable"). Note: the per-script hardcoded URLs in `hardware/robot/scripts/` predate the env var and still override it.
 
 ---

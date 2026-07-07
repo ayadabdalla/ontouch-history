@@ -89,6 +89,7 @@ def _populate() -> None:
     _try_register("seg.sam3",  lambda: __import__("perception.segmentation.sam3", fromlist=["SAM3Segmentator"]).SAM3Segmentator)
     _try_register("recon.icp",   lambda: __import__("perception.threed.rgbd_object_pose_estimator", fromlist=["RGBDObjectPoseEstimator"]).RGBDObjectPoseEstimator)
     _try_register("recon.sam3d", lambda: __import__("perception.threed.sam3d_pose_estimator", fromlist=["SAM3DPoseEstimator"]).SAM3DPoseEstimator)
+    _try_register("recon.foundationpose", lambda: __import__("perception.threed.foundationpose_pose_estimator", fromlist=["FoundationPoseEstimator"]).FoundationPoseEstimator)
     # pose tracking
     _try_register("track.icp", lambda: __import__("perception.threed.icp_tracker", fromlist=["SingleObjectPoseTracker"]).SingleObjectPoseTracker)
     # feature matching

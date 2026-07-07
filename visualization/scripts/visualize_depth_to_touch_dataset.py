@@ -164,10 +164,12 @@ def online_view(ds: D2TDataset, max_show: int = 24) -> None:
 
 
 def main():
-    config_path = Path(__file__).parent.parent / "conf" / "data_visualizer.yaml"
+    config_path = Path(__file__).parent.parent / "cfg" / "data_visualizer.yaml"
     args = OmegaConf.load(config_path)
+    bases = args.get("bases", None)
+    source = [str(b) for b in bases] if bases else args.base
     ds = D2TDataset(
-        source=args.base,
+        source=source,
         contact_max_m=args.contact_max_m,
         far_clip_m=args.far_clip_m,
         side=args.side,
@@ -175,6 +177,7 @@ def main():
         subtract_background=args.subtract_background,
         bg_frame=args.bg_frame,
         rotate_180=True,
+        flip_x_sides=tuple(args.get("flip_x_sides", []) or []),
         use_colormap=args.use_colormap,
         resize_to=tuple(args.resize),
     )
