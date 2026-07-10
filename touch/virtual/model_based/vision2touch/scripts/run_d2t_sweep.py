@@ -49,7 +49,7 @@ def main() -> None:
         run = wandb.init(
             project="depth_to_touch",
             group="sweep_d2t",
-            tags=["2026-06-25"],
+            tags=["2026-07-08", "fp-renders"],
         )
         cfg = OmegaConf.merge(base_cfg, OmegaConf.create(dict(run.config)))
         outdir = Path(cfg.outdir) / f"sweep_{run.id}"

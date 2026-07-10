@@ -51,9 +51,8 @@ def _depth_to_turbo_rgb(norm01: np.ndarray) -> np.ndarray:
 
 
 def _rotate_180_np(img: np.ndarray) -> np.ndarray:
-    # Physical DIGIT sensors are mounted upside-down: only the Y-axis is flipped.
-    # The X-axis is NOT flipped. Use flipud, not a full 180° rotation.
-    return np.ascontiguousarray(np.flipud(img))
+    # Physical DIGIT sensors are mounted upside-down: full 180° rotation.
+    return np.ascontiguousarray(np.rot90(img, 2))
 
 
 def _contact_indices(depth_paths: List[str], contact_max_m: float, far_clip_m: float) -> List[int]:
@@ -108,10 +107,6 @@ class D2TDataset(Dataset):
         self.side = side
         self.require_both_contact = bool(require_both_contact)
         self.rotate_180 = bool(rotate_180)
-        # Sides whose depth patch needs an extra X-flip to match the physical
-        # DIGIT image orientation. Empirically (FoundationPose-era analysis,
-        # 2026-07): the LEFT pairing is x-mirrored, the right is aligned —
-        # so ['left'] combined with rotate_180 gives left=rot180, right=flipud.
         self.flip_x_sides = tuple(flip_x_sides or ())
         self.use_colormap = bool(use_colormap)
         self.resize_to = resize_to

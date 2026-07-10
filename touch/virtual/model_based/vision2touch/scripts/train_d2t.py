@@ -467,6 +467,7 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
         shuffle=True,
         num_workers=args.num_workers,
         pin_memory=True,
+        persistent_workers=args.num_workers > 0,
     )
     val_loader = DataLoader(
         ds_val,
@@ -474,6 +475,7 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=True,
+        persistent_workers=args.num_workers > 0,
     )
     test_loader = DataLoader(
         ds_test,
@@ -481,6 +483,7 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=True,
+        persistent_workers=args.num_workers > 0,
     )
 
     # Model/Optim
