@@ -1,7 +1,7 @@
 """
 ComponentRegistry — maps YAML string keys to concrete classes.
 
-Usage::
+Usage examples:: (A concept, currently not wired up to a config loader)
 
     registry.register("sam2", SAM2Segmentator)
     registry.register("icp",  SingleObjectPoseTracker)

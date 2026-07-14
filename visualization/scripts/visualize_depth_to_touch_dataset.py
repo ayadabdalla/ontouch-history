@@ -5,10 +5,10 @@ import numpy as np
 import torch
 import cv2
 #create empty cv2 window to avoid errors on some platforms
-cv2.namedWindow("Depth (Turbo)  |  Digit diff  |  Digit (signal)  |  Digit BG (ref)", cv2.WINDOW_NORMAL)
+cv2.namedWindow("Render (RGB)  |  Depth (Turbo)  |  Digit diff  |  Digit (signal)  |  Digit BG (ref)", cv2.WINDOW_NORMAL)
 
 # make sure this import matches where you saved the dataset class
-from touch.dataset.d2t_dataset import D2TDataset
+from touch.dataset.d2t_dataset import D2TDataset, _rotate_180_np
 from pathlib import Path
 
 def tensor_to_bgr_depth(x: torch.Tensor) -> np.ndarray:
@@ -91,6 +91,11 @@ def preprocess_display_data(ds: D2TDataset, sample_index: int):
     # depth unchanged
     depth_bgr = tensor_to_bgr_depth(x)
 
+    # rendered RGB patch (sibling of the depth PNG), same rot180 as the depth
+    rgb_render_path = str(meta["depth_path"]).replace("_depth.png", ".png")
+    render_bgr = cv2.imread(rgb_render_path)
+    render_bgr = _rotate_180_np(render_bgr) if render_bgr is not None else None
+
     # background reference (fixed, from cache)
     y_bg = meta.get("background")
 
@@ -119,21 +124,27 @@ def preprocess_display_data(ds: D2TDataset, sample_index: int):
     signal_bgr = tensor_to_bgr_rgb(y)                     # 3rd
     bg_bgr     = tensor_to_bgr_rgb(y_bg) if y_bg is not None else np.zeros_like(signal_bgr)  # 4th
 
-    # match sizes across all four tiles
+    # match sizes across tiles
     H = min(depth_bgr.shape[0], diff_bgr.shape[0], signal_bgr.shape[0], bg_bgr.shape[0])
     W = min(depth_bgr.shape[1], diff_bgr.shape[1], signal_bgr.shape[1], bg_bgr.shape[1])
     depth_bgr  = cv2.resize(depth_bgr,  (W, H), interpolation=cv2.INTER_AREA)
     diff_bgr   = cv2.resize(diff_bgr,   (W, H), interpolation=cv2.INTER_AREA)
     signal_bgr = cv2.resize(signal_bgr, (W, H), interpolation=cv2.INTER_AREA)
     bg_bgr     = cv2.resize(bg_bgr,     (W, H), interpolation=cv2.INTER_AREA)
+    if render_bgr is not None:
+        render_bgr = cv2.resize(render_bgr, (W, H), interpolation=cv2.INTER_AREA)
 
-    # labels: 1) Depth, 2) Δ, 3) signal, 4) reference background
-    depth_bgr  = put_label(depth_bgr,  f"Depth  |  side={meta['side']}  frame={meta['frame_idx']}")
+    # labels: 1) render, 2) Depth, 3) Δ, 4) signal, 5) reference background
+    lo, hi = float(meta["lo"]), float(meta["hi"])
+    depth_bgr  = put_label(depth_bgr,  f"Depth {lo*1000:.0f}-{hi*1000:.0f}mm  |  side={meta['side']}  frame={meta['frame_idx']}")
     diff_bgr   = put_label(diff_bgr,   "Digit (abs diff)")
     signal_bgr = put_label(signal_bgr, f"Digit (signal)")
     bg_bgr     = put_label(bg_bgr,     "Digit BG (ref)" if y_bg is not None else "Digit BG (ref missing)")
 
-    panel = cv2.hconcat([depth_bgr, diff_bgr, signal_bgr, bg_bgr])
+    tiles = [depth_bgr, diff_bgr, signal_bgr, bg_bgr]
+    if render_bgr is not None:
+        tiles.insert(0, put_label(render_bgr, "Render (RGB)"))
+    panel = cv2.hconcat(tiles)
     # add all metadata as text below the panel
     meta_texts = [f"{k}: {v}" for k, v in meta.items() if k not in ['background']]
     meta_text = "\n".join(meta_texts)
@@ -151,7 +162,7 @@ def online_view(ds: D2TDataset, max_show: int = 24) -> None:
     for i in indices:
 
         panel = preprocess_display_data(ds, i)
-        cv2.imshow("Depth (Turbo)  |  Digit diff  |  Digit (signal)  |  Digit BG (ref)", panel)
+        cv2.imshow("Render (RGB)  |  Depth (Turbo)  |  Digit diff  |  Digit (signal)  |  Digit BG (ref)", panel)
         key = cv2.waitKey(0)
         if key == 27:  # ESC
             break
@@ -177,7 +188,6 @@ def main():
         subtract_background=args.subtract_background,
         bg_frame=args.bg_frame,
         rotate_180=True,
-        flip_x_sides=tuple(args.get("flip_x_sides", []) or []),
         use_colormap=args.use_colormap,
         resize_to=tuple(args.resize),
     )

@@ -17,9 +17,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import os
+import sys
+import traceback
 from pathlib import Path
 
+import torch
 import wandb
 from omegaconf import OmegaConf
 
@@ -46,6 +50,12 @@ def main() -> None:
     sweep_cfg = OmegaConf.to_container(OmegaConf.load(args.sweep_cfg), resolve=True)
 
     def agent_fn() -> None:
+        # All trials share this process. Collect cycles and return cached CUDA
+        # blocks before each trial, or leaked tensors accumulate until every
+        # later trial OOMs at its first forward pass.
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         run = wandb.init(
             project="depth_to_touch",
             group="sweep_d2t",
@@ -54,8 +64,22 @@ def main() -> None:
         cfg = OmegaConf.merge(base_cfg, OmegaConf.create(dict(run.config)))
         outdir = Path(cfg.outdir) / f"sweep_{run.id}"
         ensure_dir(outdir)
-        _train_body(cfg, outdir, cfg_path=args.cfg)
-        wandb.finish()
+        err = None
+        try:
+            _train_body(cfg, outdir, cfg_path=args.cfg)
+        except Exception:
+            # Don't let the exception propagate raw: wandb's agent keeps the
+            # traceback, whose frames pin this trial's model/optimizer on the
+            # GPU for the rest of the sweep. Log it, drop it, re-raise clean.
+            err = traceback.format_exc()
+            print(err, file=sys.stderr)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        wandb.finish(exit_code=1 if err else 0)
+        if err:
+            # raised outside the except block so no traceback chain is kept
+            raise RuntimeError(f"trial failed: {err.strip().splitlines()[-1]}")
 
     sweep_id = args.sweep_id or wandb.sweep(sweep_cfg, project="depth_to_touch")
     print(f"[sweep] id={sweep_id}  count={args.count}")

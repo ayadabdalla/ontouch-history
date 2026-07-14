@@ -92,7 +92,6 @@ class D2TDataset(Dataset):
         subtract_background: bool = True,
         bg_frame: int = 3,
         rotate_180: bool = True,
-        flip_x_sides: Sequence[str] = (),
         use_colormap: bool = False,
         resize_to: Optional[Tuple[int, int]] = None,
         input_transform: Optional[T.Compose] = None,
@@ -107,7 +106,6 @@ class D2TDataset(Dataset):
         self.side = side
         self.require_both_contact = bool(require_both_contact)
         self.rotate_180 = bool(rotate_180)
-        self.flip_x_sides = tuple(flip_x_sides or ())
         self.use_colormap = bool(use_colormap)
         self.resize_to = resize_to
         self.subtract_background = subtract_background
@@ -258,8 +256,6 @@ class D2TDataset(Dataset):
 
         if self.rotate_180:
             norm01 = _rotate_180_np(norm01)
-        if side in self.flip_x_sides:
-            norm01 = np.ascontiguousarray(np.fliplr(norm01))
 
         if self.use_colormap:
             depth_img = Image.fromarray(_depth_to_turbo_rgb(norm01), mode="RGB")

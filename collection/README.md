@@ -6,8 +6,7 @@ mechanism has its own data contract — what it saves, in what format, and how
 downstream tools expect to read it.
 
 New collection mechanisms can be added alongside the existing one; they do not
-need to share the same NPZ schema, but they should expose a `DiscoveryProtocol` in `touch\dataset\discovery`
-so datasets can consume their recordings.
+need to share the same NPZ schema, but they should expose a `DiscoveryProtocol` in `touch\dataset\discovery`, since our repo is touch first, so datasets can consume their recordings.
 
 ---
 

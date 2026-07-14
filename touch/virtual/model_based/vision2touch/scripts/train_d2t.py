@@ -90,6 +90,71 @@ class LaplacianHighFreqLoss(nn.Module):
         return F.l1_loss(lap_pred, lap_target)
 
 
+# ---------- SSIM loss ----------
+
+class SSIMLoss(nn.Module):
+    """1 − SSIM with a Gaussian window.
+
+    Structure-aware alternative to plain L1: compares local luminance,
+    contrast and structure statistics instead of per-pixel error, so it
+    rewards keeping local contrast (edges, texture) rather than averaging
+    it away. Expects inputs in [0, 1].
+    """
+
+    def __init__(self, window_size: int = 11, sigma: float = 1.5, channels: int = 3):
+        super().__init__()
+        coords = torch.arange(window_size, dtype=torch.float32) - window_size // 2
+        g = torch.exp(-(coords ** 2) / (2 * sigma ** 2))
+        g = (g / g.sum()).unsqueeze(0)
+        window = (g.t() @ g).expand(channels, 1, window_size, window_size).contiguous()
+        self.register_buffer("window", window)
+        self.channels = channels
+        self.padding = window_size // 2
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        C1, C2 = 0.01 ** 2, 0.03 ** 2  # standard SSIM constants for [0, 1] range
+        w = self.window
+        mu_p = F.conv2d(pred, w, padding=self.padding, groups=self.channels)
+        mu_t = F.conv2d(target, w, padding=self.padding, groups=self.channels)
+        mu_p2, mu_t2, mu_pt = mu_p ** 2, mu_t ** 2, mu_p * mu_t
+        var_p = F.conv2d(pred * pred, w, padding=self.padding, groups=self.channels) - mu_p2
+        var_t = F.conv2d(target * target, w, padding=self.padding, groups=self.channels) - mu_t2
+        cov = F.conv2d(pred * target, w, padding=self.padding, groups=self.channels) - mu_pt
+        ssim = ((2 * mu_pt + C1) * (2 * cov + C2)) / ((mu_p2 + mu_t2 + C1) * (var_p + var_t + C2))
+        return 1.0 - ssim.mean()
+
+
+# ---------- VGG perceptual loss ----------
+
+class VGGPerceptualLoss(nn.Module):
+    """L1 in VGG16 feature space (relu1_2, relu2_2, relu3_3).
+
+    Pixel L1 is minimised by the blurry mean of plausible outputs; feature-space
+    L1 is not — a blurred image has very different VGG activations from a sharp
+    one, so this term pushes predictions toward perceptually sharp textures.
+    Expects RGB inputs in [0, 1].
+    """
+
+    def __init__(self):
+        super().__init__()
+        from torchvision.models import vgg16, VGG16_Weights
+        features = vgg16(weights=VGG16_Weights.IMAGENET1K_V1).features[:16].eval()
+        for p in features.parameters():
+            p.requires_grad_(False)
+        self.slices = nn.ModuleList([features[:4], features[4:9], features[9:16]])
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        p = (pred - self.mean) / self.std
+        t = (target - self.mean) / self.std
+        loss = pred.new_zeros(())
+        for s in self.slices:
+            p, t = s(p), s(t)
+            loss = loss + F.l1_loss(p, t)
+        return loss
+
+
 # ---------- Paired augments (Mirroring two given tensors across the vertical axis) ----------
 class PairedHFlip:
     def __init__(self, p: float = 0.5):
@@ -259,6 +324,10 @@ def run_epoch(
     hf_loss_fn: LaplacianHighFreqLoss | None = None,
     hf_weight: float = 0.0,
     mask_alpha: float = 0.0,
+    ssim_loss_fn: "SSIMLoss | None" = None,
+    ssim_weight: float = 0.0,
+    perc_loss_fn: "VGGPerceptualLoss | None" = None,
+    perc_weight: float = 0.0,
 ):
     if train:
         model.train()
@@ -267,9 +336,14 @@ def run_epoch(
 
     total_l1 = 0.0
     total_hf = 0.0
+    total_ssim = 0.0
+    total_perc = 0.0
     total_psnr = 0.0
     steps = 0
     use_mask = mask_alpha > 0
+    use_hf = hf_loss_fn is not None and hf_weight > 0
+    use_ssim = ssim_loss_fn is not None and ssim_weight > 0
+    use_perc = perc_loss_fn is not None and perc_weight > 0
 
     # Enable AMP only if a scaler is provided *and* enabled
     amp_enabled = scaler is not None and getattr(scaler, "is_enabled", lambda: False)()
@@ -300,9 +374,15 @@ def run_epoch(
                 l1 = F.l1_loss(y_hat, y)
 
             loss = l1
-            if hf_loss_fn is not None and hf_weight > 0:
+            if use_hf:
                 hf = hf_loss_fn(y_hat, y, weight=weight)
                 loss = loss + hf_weight * hf
+            if use_ssim:
+                ssim = ssim_loss_fn(y_hat, y)
+                loss = loss + ssim_weight * ssim
+            if use_perc:
+                perc = perc_loss_fn(y_hat, y)
+                loss = loss + perc_weight * perc
 
         if train:
             optimizer.zero_grad(set_to_none=True)
@@ -316,8 +396,12 @@ def run_epoch(
 
         with torch.no_grad():
             batch_psnr = psnr(y_hat.detach(), y)
-            if hf_loss_fn is not None and hf_weight > 0:
+            if use_hf:
                 total_hf += float(hf.detach().item())
+            if use_ssim:
+                total_ssim += float(ssim.detach().item())
+            if use_perc:
+                total_perc += float(perc.detach().item())
 
         total_l1 += float(l1.detach().item())
         total_psnr += float(batch_psnr.detach().item())
@@ -325,15 +409,26 @@ def run_epoch(
 
         # Update tqdm progress bar
         postfix = {"L1": total_l1 / steps, "PSNR": total_psnr / steps}
-        if hf_weight > 0:
+        if use_hf:
             postfix["HF"] = total_hf / steps
+        if use_ssim:
+            postfix["SSIM"] = total_ssim / steps
+        if use_perc:
+            postfix["Perc"] = total_perc / steps
         loop.set_postfix(**postfix)
 
         if (max_steps > 0) and (steps >= max_steps):
             break
 
-    avg_hf = total_hf / steps if steps > 0 else 0.0
-    return total_l1 / steps, total_psnr / steps, avg_hf
+    extras = {}
+    if steps > 0:
+        if use_hf:
+            extras["hf_loss"] = total_hf / steps
+        if use_ssim:
+            extras["ssim_loss"] = total_ssim / steps
+        if use_perc:
+            extras["perc_loss"] = total_perc / steps
+    return total_l1 / steps, total_psnr / steps, extras
 
 
 # ---------- Main ----------
@@ -487,7 +582,10 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
     )
 
     # Model/Optim
-    model = UNet(in_ch=in_ch, out_ch=3, base=128, bilinear=True).to(device)
+    model_base = int(args.get("model_base", 128))
+    model = UNet(in_ch=in_ch, out_ch=3, base=model_base, bilinear=True).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"[model] UNet base={model_base} params={n_params / 1e6:.1f}M")
     opt = torch.optim.AdamW(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
@@ -498,13 +596,23 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
     # Optional simple paired augmentation
     augment = PairedHFlip(p=0.5)
 
-    # High-frequency loss and contact-mask weighting
-    hf_weight = getattr(args, "hf_weight", 0.0)
+    # Auxiliary losses and contact-mask weighting
+    hf_weight = float(args.get("hf_weight", 0.0))
     hf_loss_fn = LaplacianHighFreqLoss().to(device) if hf_weight > 0 else None
-    mask_alpha = getattr(args, "mask_alpha", 0.0)
+    ssim_weight = float(args.get("ssim_weight", 0.0))
+    ssim_loss_fn = SSIMLoss().to(device) if ssim_weight > 0 else None
+    perc_weight = float(args.get("perc_weight", 0.0))
+    perc_loss_fn = VGGPerceptualLoss().to(device) if perc_weight > 0 else None
+    mask_alpha = float(args.get("mask_alpha", 0.0))
+    loss_kwargs = dict(
+        hf_loss_fn=hf_loss_fn, hf_weight=hf_weight,
+        ssim_loss_fn=ssim_loss_fn, ssim_weight=ssim_weight,
+        perc_loss_fn=perc_loss_fn, perc_weight=perc_weight,
+        mask_alpha=mask_alpha,
+    )
 
     for epoch in range(1, args.epochs + 1):
-        train_l1, train_psnr, train_hf = run_epoch(
+        train_l1, train_psnr, train_extras = run_epoch(
             model,
             train_loader,
             opt,
@@ -513,20 +621,19 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
             train=True,
             max_steps=args.max_train_steps,
             augment=augment,
-            hf_loss_fn=hf_loss_fn,
-            hf_weight=hf_weight,
-            mask_alpha=mask_alpha,
+            **loss_kwargs,
         )
         with torch.no_grad():
-            val_l1, val_psnr, val_hf = run_epoch(
+            val_l1, val_psnr, val_extras = run_epoch(
                 model, val_loader, opt, device, scaler=None, train=False,
-                hf_loss_fn=hf_loss_fn, hf_weight=hf_weight,
-                mask_alpha=mask_alpha,
+                **loss_kwargs,
             )
 
-        hf_str = f" HF={train_hf:.4f}" if hf_weight > 0 else ""
+        extras_str = "".join(
+            f" {k.replace('_loss', '').upper()}={v:.4f}" for k, v in train_extras.items()
+        )
         print(
-            f"Epoch {epoch:03d} | train L1={train_l1:.4f}{hf_str} PSNR={train_psnr:.2f} | val L1={val_l1:.4f} PSNR={val_psnr:.2f}"
+            f"Epoch {epoch:03d} | train L1={train_l1:.4f}{extras_str} PSNR={train_psnr:.2f} | val L1={val_l1:.4f} PSNR={val_psnr:.2f}"
         )
 
         # Log metrics to wandb
@@ -537,9 +644,10 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
             "val/l1": val_l1,
             "val/psnr": val_psnr,
         }
-        if hf_weight > 0:
-            log_dict["train/hf_loss"] = train_hf
-            log_dict["val/hf_loss"] = val_hf
+        for k, v in train_extras.items():
+            log_dict[f"train/{k}"] = v
+        for k, v in val_extras.items():
+            log_dict[f"val/{k}"] = v
         wandb.log(log_dict)
 
         # Save best
@@ -553,9 +661,10 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
                     "optimizer": opt.state_dict(),
                     "best_val": best_val,
                     "in_ch": in_ch,
-                    "img_size": args.img_size,
+                    # plain list: ListConfig breaks torch.load(weights_only=True)
+                    "img_size": [int(v) for v in args.img_size],
                     "arch": "unet",
-                    "arch_kwargs": {"out_ch": 3, "base": 128, "bilinear": True},
+                    "arch_kwargs": {"out_ch": 3, "base": model_base, "bilinear": True},
                 },
                 outdir / "checkpoints/best.pt",
             )
@@ -589,18 +698,20 @@ def _train_body(args, outdir: Path, cfg_path: str | None = None) -> dict:
     model.load_state_dict(ckpt["model"])
     model.eval()
 
-    test_l1, test_psnr, test_hf = run_epoch(
-        model, test_loader, opt, device, scaler=None, train=False,
-        hf_loss_fn=hf_loss_fn, hf_weight=hf_weight,
-        mask_alpha=mask_alpha,
+    with torch.no_grad():
+        test_l1, test_psnr, test_extras = run_epoch(
+            model, test_loader, opt, device, scaler=None, train=False,
+            **loss_kwargs,
+        )
+    extras_str = "".join(
+        f" {k.replace('_loss', '').upper()}={v:.4f}" for k, v in test_extras.items()
     )
-    hf_str = f" HF={test_hf:.4f}" if hf_weight > 0 else ""
-    print(f"TEST | L1={test_l1:.4f}{hf_str} PSNR={test_psnr:.2f}")
+    print(f"TEST | L1={test_l1:.4f}{extras_str} PSNR={test_psnr:.2f}")
 
     # Log test metrics to wandb
     test_log = {"test/l1": test_l1, "test/psnr": test_psnr}
-    if hf_weight > 0:
-        test_log["test/hf_loss"] = test_hf
+    for k, v in test_extras.items():
+        test_log[f"test/{k}"] = v
     wandb.log(test_log)
 
     # Save a final test preview grid (first batch)
