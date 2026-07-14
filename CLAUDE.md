@@ -301,6 +301,17 @@ A CPU-only `Dockerfile.ontouch.cpu` exists but is not wired to the devcontainer,
 
 **flash_attn version conflict (SAM3D vs. Sparsh)** — `sam3d_objects` hard-pins `flash-attn==2.8.3`; xformers (pulled in by Sparsh) only certifies `2.7.1–2.7.4` and raises `ImportError: Requires Flash-Attention version >=2.7.1,<=2.7.4 but got 2.8.3` at *import time* (the guard lives in `xformers/ops/fmha/flash.py`, not in Sparsh). Resolved by keeping 2.8.3 and setting `XFORMERS_IGNORE_FLASH_VERSION_CHECK=1` (xformers' built-in escape hatch) — declared as `ENV` in `Dockerfile.ontouch.gpu` and `containerEnv` in `.devcontainer/devcontainer.json`. The override only bypasses the import check; it's safe here because our Sparsh force path does not dispatch to the xformers flash backend. If you ever route Sparsh attention through that backend, re-verify or downgrade flash_attn to 2.7.4.
 
+**SSH agent forwarding into the container shows "The agent has no identities"** — the container's `SSH_AUTH_SOCK` (e.g. `/tmp/vscode-ssh-auth-*.sock`) is a live relay to *whatever `SSH_AUTH_SOCK` the VS Code Server process on the host had at startup* — not necessarily the agent in your current terminal. On a host with multiple ssh-agents (e.g. a persistent one at `/run/user/<uid>/openssh_agent` vs. a per-session forwarded one at `/tmp/ssh-*/agent.<pid>`), `ssh-add`-ing a key in your terminal can load it into the wrong agent. Diagnose by finding the VS Code Server process on the host and reading its actual env:
+```bash
+pgrep -af vscode-server | head -5
+tr '\0' '\n' < /proc/<PID>/environ | grep SSH_AUTH_SOCK
+```
+Then load the key into *that* socket explicitly, not whatever your shell's `$SSH_AUTH_SOCK` currently points to:
+```bash
+SSH_AUTH_SOCK=/run/user/<uid>/openssh_agent ssh-add ~/.ssh/id_ed25519
+```
+No container/window restart needed — the relay is live, so `ssh-add -l` inside the container should immediately reflect it.
+
 `.dockerignore` excludes caches, virtual envs, data directories, model weights, and recordings — mounted at runtime or fetched separately, not baked into the image.
 
 ---

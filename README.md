@@ -105,6 +105,25 @@ socat TCP-LISTEN:9100,fork TCP:172.17.0.2:9100 &
 
 `172.17.0.2` is the default container IP on the Docker bridge — check with `docker inspect <container_name>` if it differs.
 
+### `ssh-add -l` inside the devcontainer says "The agent has no identities"
+
+The container's `SSH_AUTH_SOCK` relays to whatever ssh-agent the VS Code Server process on the host had at startup — not necessarily the agent in the terminal where you ran `ssh-add`. Hosts with more than one ssh-agent running (e.g. a persistent one at `/run/user/<uid>/openssh_agent` alongside a per-session forwarded one at `/tmp/ssh-*/agent.<pid>`) can end up with the key loaded into the wrong one.
+
+Find which socket VS Code Server actually has, on the host (not inside the container):
+
+```bash
+pgrep -af vscode-server | head -5
+tr '\0' '\n' < /proc/<PID>/environ | grep SSH_AUTH_SOCK
+```
+
+Then load the key into that socket explicitly:
+
+```bash
+SSH_AUTH_SOCK=/run/user/<uid>/openssh_agent ssh-add ~/.ssh/id_ed25519
+```
+
+The relay is live, so no container or window restart is needed — `ssh-add -l` inside the container should pick it up immediately.
+
 ---
 
 ## Key Interfaces
