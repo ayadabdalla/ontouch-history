@@ -11,6 +11,22 @@ ENV TZ=Etc/UTC
 ARG TORCH_CUDA_ARCH_LIST="8.9"
 ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
 
+# nvidia-container-toolkit default capabilities are "compute,utility" (CUDA only) — no
+# EGL/GLX vendor libs get mounted in, so the Orbbec depth engine's EGL init fails
+# (retCode204) even with /dev/dri/renderD128 present. "all" adds graphics/display/video.
+ENV NVIDIA_DRIVER_CAPABILITIES=all
+
+# nvidia-container-toolkit mounts the NVIDIA driver's .so files (libEGL_nvidia.so.0 etc.)
+# at container start, but does not mount the glvnd ICD manifest that normally ships with
+# the driver package. Without it, libglvnd never learns libEGL_nvidia.so.0 exists, so
+# every EGL call — including the depth engine's headless request against
+# /dev/dri/renderD128 — silently resolves through Mesa instead, causing retCode204.
+# This directory isn't touched by the toolkit's runtime mounts, so baking the manifest
+# into the image persists it across every container start.
+RUN mkdir -p /usr/share/glvnd/egl_vendor.d \
+    && echo '{ "file_format_version": "1.0.0", "ICD": { "library_path": "libEGL_nvidia.so.0" } }' \
+       > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+
 # ── Rename ubuntu → vscode user ───────────────────────────────────────────────
 RUN usermod -l $USERNAME ubuntu \
     && groupmod -n $USERNAME ubuntu \
@@ -32,7 +48,8 @@ RUN apt-get update && apt-get install -y \
     libgl1-mesa-dev libglib2.0-0 \
     libsm6 libxrender1 libxext6 \
     libosmesa6-dev libgomp1 \
-    libeigen3-dev libboost-system-dev libboost-program-options-dev
+    libeigen3-dev libboost-system-dev libboost-program-options-dev \
+    libusb-1.0-0-dev
 
 # Accept GitHub SSH host key system-wide so all users (incl. vscode) can reach it
 RUN ssh-keyscan github.com >> /etc/ssh/ssh_known_hosts
