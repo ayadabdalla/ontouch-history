@@ -225,9 +225,11 @@ def run_camera_pipeline(
         print("    [SKIP] No frames with both depth and color.")
         return
 
-    # Depth-blindness check: dark objects can absorb the projector/IR pattern
-    # (grapes on Orbbec), leaving no valid depth inside the mask. FoundationPose
-    # cannot register without object depth — skip such cameras outright.
+    # Depth-blindness check: glossy/translucent objects can specularly reflect
+    # or subsurface-scatter the projector/IR pattern (grapes on Orbbec), leaving
+    # no valid depth inside the mask. FoundationPose cannot register without
+    # object depth — skip such cameras outright.
+    # 10 is a cheap number of frames to decide whether to reject a camera
     probe = sorted((i for i in mask_by_idx if i in set(frame_ids)),
                    key=lambda i: (mask_by_idx[i] > 0).sum(), reverse=True)[:10]
     fracs = []
@@ -240,7 +242,7 @@ def run_camera_pipeline(
         if m.ndim == 3:
             m = m[..., 0]
         fracs.append(float((dep[m] > 0).sum() / max(m.sum(), 1)))
-    if fracs and float(np.median(fracs)) < 0.2:
+    if fracs and float(np.median(fracs)) < 0.2: # median of 10 largest masks has less than 20 percent valid depth pixels
         print(f"    [SKIP] object is depth-blind for this camera "
               f"(median valid-depth fraction in mask: {np.median(fracs):.2f})")
         return
