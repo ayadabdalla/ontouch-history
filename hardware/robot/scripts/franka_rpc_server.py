@@ -12,7 +12,7 @@ from pylibfranka import (
     JointPositions, CartesianPose, JointVelocities, Torques
 )
 
-from ontouch.hardware.robot.desk_pylibfranka import Desk
+from ontouch.hardware.robot.franka_desk_pylibfranka import Desk
 
 _CONFIG_PATH = Path(__file__).parent.parent / "config" / "robot_config.yaml"
 config = OmegaConf.load(_CONFIG_PATH)
