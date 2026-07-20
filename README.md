@@ -124,6 +124,18 @@ SSH_AUTH_SOCK=/run/user/<uid>/openssh_agent ssh-add ~/.ssh/id_ed25519
 
 The relay is live, so no container or window restart is needed — `ssh-add -l` inside the container should pick it up immediately.
 
+### `ModuleNotFoundError: No module named 'pkg_resources'` (SAM3 import)
+
+`sam3`'s `model_builder.py` does `import pkg_resources` at runtime. Recent `setuptools` releases (81+) dropped the bundled `pkg_resources` module, so a venv with a newer `setuptools` breaks this import on any `from perception.segmentation.sam2 import ...` (it re-exports `sam3` internally).
+
+Workaround — downgrade setuptools in the venv:
+
+```bash
+pip install "setuptools<81"
+```
+
+This fixed it locally (`setuptools` 83.0.0 → 80.10.2), but **not yet verified against the rest of the stack** (sam3d_objects, kaolin, etc. all touch `pkg_resources`/`setuptools` in their build steps — see `Dockerfile.ontouch.gpu`). Not yet baked into the Dockerfile pending that check; re-run a full build/import smoke test before pinning it there.
+
 ---
 
 ## Key Interfaces
