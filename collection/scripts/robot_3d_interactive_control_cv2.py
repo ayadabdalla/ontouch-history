@@ -1105,10 +1105,24 @@ class RobotInteractiveController:
                 else:
                     self.recordings["rsD435_depth_scale"].append(None)
 
-                # robot/gripper state optional
-                self.recordings["robot_poses"].append(None)
-                self.recordings["robot_joint_states"].append(None)
-                self.recordings["gripper_widths"].append(None)
+                # robot/gripper state optional — NaN-shaped sentinels (not None) so
+                # these stay real numeric ndarrays; mixing None into an ndarray-valued
+                # field is what causes np.savez's inhomogeneous-shape crash.
+                self.recordings["robot_poses"].append(np.full((4, 4), np.nan))
+                self.recordings["robot_joint_states"].append(np.full(7, np.nan))
+                self.recordings["gripper_widths"].append(np.nan)
+
+                # Keep every other recording key index-aligned with timestamps even
+                # though force mode doesn't collect this data — None is safe here
+                # since these fields are scalars/dicts, not ndarrays (see save_recordings).
+                self.recordings["active_camera"].append(self.active_camera)
+                self.recordings["segmentation_masks"].append(None)
+                self.recordings["segmentation_points"].append(None)
+                self.recordings["orbbec_color_images"].append(None)
+                self.recordings["orbbec_depth_data"].append(None)
+                self.recordings["rsD405_color_images"].append(None)
+                self.recordings["rsD405_depth_data"].append(None)
+                self.recordings["rsD405_depth_scale"].append(np.nan)
 
                 self.current_frame_idx += 1
                 return
@@ -1902,8 +1916,23 @@ class RobotInteractiveController:
                 os.makedirs(experiment_dir, exist_ok=True)
             filename = os.path.join(experiment_dir, filename)
 
+            # Image/depth fields legitimately mix None (frame not captured that
+            # step, e.g. during force mode) with ndarrays of real frames. Left to
+            # its own inference, np.savez raises "inhomogeneous shape" on that mix
+            # (numpy starts inferring a numeric sub-array shape from the ndarrays,
+            # then chokes on None). Build these explicitly as object arrays instead.
+            object_dtype_keys = [
+                "orbbec_color_images", "orbbec_depth_data",
+                "rsD435_color_images", "rsD435_depth_data",
+                "rsD405_color_images", "rsD405_depth_data",
+            ] + [f"digit_{side}_frames" for side in self.digit_sensors]
+            to_save = dict(self.recordings)
+            for key in object_dtype_keys:
+                if key in to_save:
+                    to_save[key] = np.array(to_save[key], dtype=object)
+
             # Save recordings
-            np.savez_compressed(filename, **self.recordings)
+            np.savez_compressed(filename, **to_save)
             print(f"Recordings saved to {filename}")
             try:
                 if "force_logs" in self.recordings:
