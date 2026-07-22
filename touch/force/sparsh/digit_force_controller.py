@@ -261,7 +261,7 @@ class SparshForceController:
                 contact = (
                     (0 <= mean_normal_error < thresh)
                     # or (0 <= max_normal_error < thresh)
-                    or delta_mean_normal_error <= -thresh
+                    # or delta_mean_normal_error <= -thresh
                     # or (0 <= mean_shear_error < thresh)
                     # or (0 <= max_shear_error < thresh)
                     # or delta_mean_shear_error <= -self._force_params.get("delta_mean_shear_error_threshold", 0.005)

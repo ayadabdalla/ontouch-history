@@ -505,6 +505,17 @@ class RobotInteractiveController:
                             None
                         )
                         if cam is not None:
+                            # _process_all_frames() is what normally refreshes
+                            # camera_images, but it's skipped while force_mode is
+                            # True — pull a fresh frame for just the displayed
+                            # camera here so this window doesn't stay frozen.
+                            if cam == "orbbec":
+                                fresh, _, _ = self.orbbec_camera.get_aligned_rgbd()
+                            else:
+                                fresh, _, _ = self.realsense_cameras[cam].get_aligned_rgbd()
+                            if fresh is not None:
+                                self.camera_images[cam] = fresh
+
                             img = self.camera_images[cam]
                             if cam.startswith("rs"):
                                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
