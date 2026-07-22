@@ -25,6 +25,13 @@ class SparshForceController:
     applies a PD controller on the gripper to regulate contact force.
     """
 
+    # _normal2mask tunables (see below).
+    _MASK_BORDER = 15          # crop this many edge px first: sensor vignetting/shadow near the gel border reads as false height
+    _MASK_CLIP = 50            # zero any pixel below this (0-255 scale) before thresholding, so background noise doesn't skew the quantile
+    _MASK_QUANTILE = 0.9       # contact = top 10% of remaining height; adapts per frame instead of a fixed absolute height
+    _MASK_RATIO = 1.0          # multiplier on that quantile value, to loosen/tighten the threshold
+    _MASK_THRESHOLD_CAP = 240  # arbitrary margin below the 255 ceiling, so a firm press's near-saturated quantile still clears "hm > threshold"
+
     def __init__(
         self,
         force_model: Union[SparshForceEstimator, SparshForceEstimatorProcess],
@@ -34,6 +41,7 @@ class SparshForceController:
         sensor_combination_method: str = "min",
         sensor_weights: Optional[List[float]] = None,
         contact_threshold: Optional[float] = None,
+        visualize: bool = True,
     ):
         """
         Args:
@@ -41,14 +49,21 @@ class SparshForceController:
             sensors: One SparshInputBuilder per tactile sensor.
             robot: Optional FrankaRPCClient for gripper control.
             force_controller_parameters: PD gains and force targets. Keys:
-                kp_slow, kp_fast, kd, target_normal_max, target_shear_mean,
-                target_shear_max, delta_error_threshold,
-                delta_shear_error_threshold, error_threshold.
+                kp_slow, kp_fast, kd, target_mean_normal, target_max_normal,
+                target_mean_shear, target_max_shear, delta_mean_shear_error_threshold,
+                delta_max_shear_error_threshold, error_threshold.
             sensor_combination_method: How to merge outputs across sensors.
                 One of "min", "max", "average", "sum", "concat", "separate".
             sensor_weights: Per-sensor weights for the "average" method.
             contact_threshold: Std-dev threshold below which a sensor is
-                considered not in contact. Defaults to 0.017.
+                considered not in contact. Defaults to 0.017 — an empirically
+                eyeballed magic number (no calibration procedure or derivation
+                behind it; duplicated as-is in scripts/stream_normal_force.py).
+            visualize: Whether to run the matplotlib quiver overlay (masked
+                normal map + contact-threshold gating + range calibration).
+                None of this feeds the PD control loop, which always uses the
+                raw (unmasked) model output — set False to skip it entirely
+                when running the controller standalone/headless.
         """
         self._model = force_model
         self._sensors = sensors
@@ -57,12 +72,15 @@ class SparshForceController:
         self._combination_method = sensor_combination_method
         n = len(sensors)
         self._weights = sensor_weights or [1.0] * n
+        self._visualize = visualize
 
+        # Magic number: eyeballed no-contact noise floor, not derived/calibrated.
         self._contact_threshold = contact_threshold if contact_threshold is not None else 0.017
 
-        self._img_buffers = [deque(maxlen=5) for _ in range(n)]
+        self._img_buffers = [deque(maxlen=5) for _ in range(n)] if visualize else []
         self._bg_templates: List[torch.Tensor] = []
-        self._set_bg_templates()
+        if visualize:
+            self._set_bg_templates()
 
     # -- Initialisation -------------------------------------------------------
 
@@ -89,13 +107,12 @@ class SparshForceController:
 
         Returns a list of per-frame tactile image lists (one entry per sensor).
         """
-        border, ratio, clip = 15, 1.0, 50
-        prev_error = 0.0
-        prev_shear_error = 0.0
-        prev_shear_error_max = 0.0
-        buffer: list = []
-        shear_buffer: list = []
-        shear_buffer_max: list = []
+        prev_mean_normal_error = 0.0
+        prev_mean_shear_error = 0.0
+        prev_max_shear_error = 0.0
+        mean_normal_error_buffer: list = []
+        mean_shear_error_buffer: list = []
+        max_shear_error_buffer: list = []
         tactile_images: list = []
         init_done = False
         step = 0
@@ -105,23 +122,35 @@ class SparshForceController:
             f"Multi-Sparsh demo starting with {n} sensor(s). "
             f"Combination: {self._combination_method}."
         )
-        print("Starting range calibration … Please do not touch the sensors.")
-
-        for _ in range(5):
-            for i, builder in enumerate(self._sensors):
-                inputs = builder.get_model_inputs()
-                img_fg = inputs["image"][0:3].permute(1, 2, 0).cpu().numpy()
-                img_fg = cv2.GaussianBlur(img_fg, (5, 5), 0)
-                self._img_buffers[i].append(img_fg)
-            time.sleep(0.1)
+        if self._visualize:
+            print("Starting range calibration … Please do not touch the sensors.")
+            for _ in range(5):
+                for i, builder in enumerate(self._sensors):
+                    inputs = builder.get_model_inputs()
+                    img_fg = inputs["image"][0:3].permute(1, 2, 0).cpu().numpy()
+                    img_fg = cv2.GaussianBlur(img_fg, (5, 5), 0)
+                    self._img_buffers[i].append(img_fg)
+                time.sleep(0.1)
 
         while True:
             if max_steps is not None and step >= max_steps:
                 return tactile_images
+
+            try:
+                all_inputs = [b.get_model_inputs() for b in self._sensors]
+            except Exception as e:
+                print(f"Sensor read failed ({e}); holding gripper and retrying…")
+                time.sleep(0.2)
+                continue
+
+            stale = [i for i, b in enumerate(self._sensors) if b.is_stale()]
+            if stale:
+                print(f"Sensor(s) {stale} not producing new frames; holding gripper and waiting…")
+                time.sleep(0.2)
+                continue
+
             step += 1
-            all_inputs = [b.get_model_inputs() for b in self._sensors]
-            current_imgs = [inp["current_image_color"] for inp in all_inputs]
-            tactile_images.append(list(current_imgs))
+            tactile_images.append([inp["current_image_color"] for inp in all_inputs])
 
             sensor_outputs: Dict = {}
             sensor_normals: list = []
@@ -132,9 +161,6 @@ class SparshForceController:
                 out_normal = self._model.predict(x_bg, mode="normal")
 
                 x = inputs["image"].unsqueeze(0)
-                img_fg = inputs["image"][0:3].permute(1, 2, 0).cpu().numpy()
-                img_fg = cv2.GaussianBlur(img_fg, (5, 5), 0)
-                self._img_buffers[i].append(img_fg)
                 out_shear = self._model.predict(x, mode="shear")
 
                 sensor_outputs[f"sensor_{i}"] = {
@@ -142,12 +168,28 @@ class SparshForceController:
                     "shear": out_shear["shear"],
                 }
 
+                shear = (
+                    out_shear["shear"].cpu().detach().squeeze().permute(1, 2, 0).numpy()
+                )
+                sensor_shears.append(shear)
+
+                if not self._visualize:
+                    continue
+
+                img_fg = inputs["image"][0:3].permute(1, 2, 0).cpu().numpy()
+                img_fg = cv2.GaussianBlur(img_fg, (5, 5), 0)
+                self._img_buffers[i].append(img_fg)
+
                 normal_unmask = self._normalize_image(out_normal["normal"])
                 if normal_unmask.mean() > 0.4:
                     normal_unmask = 1.0 - normal_unmask
 
                 mask = self._normal2mask(
-                    normal_unmask, self._bg_templates[i], border, ratio, clip
+                    normal_unmask,
+                    self._bg_templates[i],
+                    self._MASK_BORDER,
+                    self._MASK_RATIO,
+                    self._MASK_CLIP,
                 )
                 avg_img = np.mean(np.array(self._img_buffers[i]), axis=0)
                 if avg_img.std() <= self._contact_threshold:
@@ -157,56 +199,26 @@ class SparshForceController:
                 normal = cv2.dilate(normal, np.ones((5, 5), np.uint8), iterations=3)
                 normal = cv2.erode(normal, np.ones((5, 5), np.uint8), iterations=2)
                 normal = cv2.GaussianBlur(normal, (15, 15), 0)
-
-                shear = (
-                    out_shear["shear"].cpu().detach().squeeze().permute(1, 2, 0).numpy()
-                )
                 sensor_normals.append(normal)
-                sensor_shears.append(shear)
 
-            if not sensor_normals:
+            if not sensor_shears:
                 continue
 
-            if not init_done:
-                self._init_shear_multi(sensor_shears, sensor_normals)
-                init_done = True
-                print("Calibration completed.")
+            if self._visualize:
+                if not init_done:
+                    self._init_shear_multi(sensor_shears, sensor_normals)
+                    init_done = True
+                    print("Calibration completed.")
 
-            self.update_shear_multi(sensor_shears, sensor_normals)
-
-            # Display combined visualization
-            img_size = (240 * 3, 320 * 3)
-            b = 10
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            org = (15, 35)
-            for i, raw_img in enumerate(current_imgs):
-                rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
-                rgb = cv2.resize(rgb, img_size).astype(np.uint8)
-                im_n = cv2.resize(sensor_normals[i], img_size)
-                im_n = cv2.applyColorMap(
-                    (im_n * 255).astype(np.uint8), cv2.COLORMAP_INFERNO
-                )
-                for panel, label in [(rgb, f"Sensor {i}"), (im_n, f"Normal {i}")]:
-                    panel = cv2.copyMakeBorder(
-                        panel, b, b, b, b, cv2.BORDER_CONSTANT, value=[255, 255, 255]
-                    )
-                    cv2.putText(panel, label, org, font, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+                self.update_shear_multi(sensor_shears, sensor_normals)
 
             # Combine sensor outputs
             if self._combination_method == "separate":
                 combined_normal = sensor_outputs["sensor_0"]["normal"]
-                combined_shear = sensor_shears[0]
+                combined_shear = sensor_outputs["sensor_0"]["shear"]
             else:
                 combined_normal = self._combine_outputs(sensor_outputs, "normal")
-                if self._combination_method == "average":
-                    weights = self._weights[: len(sensor_shears)]
-                    combined_shear = np.average(sensor_shears, axis=0, weights=weights)
-                elif self._combination_method == "max":
-                    combined_shear = np.max(sensor_shears, axis=0)
-                elif self._combination_method == "sum":
-                    combined_shear = np.sum(sensor_shears, axis=0)
-                else:
-                    combined_shear = sensor_shears[0]
+                combined_shear = self._combine_outputs(sensor_outputs, "shear")
 
             normal_np = combined_normal.cpu().detach().numpy()
             print(
@@ -215,28 +227,29 @@ class SparshForceController:
             )
 
             thresh = self._force_params.get("error_threshold", 0.003)
-            target_normal_max = self._force_params.get("target_normal_max", 0.075)
-            target_shear_max = self._force_params.get("target_shear_max", 0.33)
-            target_shear_mean = self._force_params.get("target_shear_mean", 0.045)
+            target_mean_normal = self._force_params.get("target_mean_normal", 0.075)
+            target_max_normal = self._force_params.get("target_max_normal", 0.075)
+            target_mean_shear = self._force_params.get("target_mean_shear", 0.045)
+            target_max_shear = self._force_params.get("target_max_shear", 0.33)
             kp = self._force_params.get("kp_slow", 0.005)
             kd = self._force_params.get("kd", 0.002)
 
-            error_mean = target_normal_max - float(normal_np.mean())
-            error_max = target_normal_max - float(normal_np.max())
-            shear_error_mean = target_shear_mean - float(combined_shear.mean())
-            shear_error_max = target_shear_max - float(combined_shear.max())
+            mean_normal_error = target_mean_normal - float(normal_np.mean())
+            max_normal_error = target_max_normal - float(normal_np.max())
+            mean_shear_error = target_mean_shear - float(combined_shear.mean())
+            max_shear_error = target_max_shear - float(combined_shear.max())
 
-            delta_error = error_mean - prev_error
-            delta_shear_mean = shear_error_mean - prev_shear_error
-            delta_shear_max = shear_error_max - prev_shear_error_max
-            prev_error = error_mean
-            prev_shear_error = shear_error_mean
-            prev_shear_error_max = shear_error_max
+            delta_mean_normal_error = mean_normal_error - prev_mean_normal_error
+            delta_mean_shear_error = mean_shear_error - prev_mean_shear_error
+            delta_max_shear_error = max_shear_error - prev_max_shear_error
+            prev_mean_normal_error = mean_normal_error
+            prev_mean_shear_error = mean_shear_error
+            prev_max_shear_error = max_shear_error
 
             stabilized = (
-                (len(buffer) >= 15 and np.mean(buffer[-15:]) < 0.0005)
-                or (len(shear_buffer) >= 15 and np.mean(shear_buffer[-15:]) < 0.0002)
-                or (len(shear_buffer_max) >= 15 and np.mean(shear_buffer_max[-15:]) < 0.0005)
+                (len(mean_normal_error_buffer) >= 15 and np.mean(mean_normal_error_buffer[-15:]) < 0.0005)
+                or (len(mean_shear_error_buffer) >= 15 and np.mean(mean_shear_error_buffer[-15:]) < 0.0002)
+                or (len(max_shear_error_buffer) >= 15 and np.mean(max_shear_error_buffer[-15:]) < 0.0005)
             )
             if stabilized:
                 print("controller stabilized")
@@ -246,33 +259,33 @@ class SparshForceController:
                     return tactile_images
             else:
                 contact = (
-                    (0 <= error_mean < thresh)
-                    or (0 <= error_max < thresh)
-                    or delta_error <= -thresh
-                    or (0 <= shear_error_mean < thresh)
-                    or (0 <= shear_error_max < thresh)
-                    or delta_shear_mean <= -self._force_params.get("delta_error_threshold", 0.005)
-                    or delta_shear_max <= -self._force_params.get("delta_shear_error_threshold", 0.03)
+                    (0 <= mean_normal_error < thresh)
+                    # or (0 <= max_normal_error < thresh)
+                    or delta_mean_normal_error <= -thresh
+                    # or (0 <= mean_shear_error < thresh)
+                    # or (0 <= max_shear_error < thresh)
+                    # or delta_mean_shear_error <= -self._force_params.get("delta_mean_shear_error_threshold", 0.005)
+                    # or delta_max_shear_error <= -self._force_params.get("delta_max_shear_error_threshold", 0.03)
                 )
                 if contact:
                     kp = self._force_params.get("kp_slow", 0.005)
                     print("contact detected, slow mode")
-                    buffer.append(error_mean)
-                    shear_buffer.append(shear_error_mean)
-                    shear_buffer_max.append(shear_error_max)
-                elif error_mean >= thresh:
-                    if len(buffer) < 10:
+                    mean_normal_error_buffer.append(mean_normal_error)
+                    mean_shear_error_buffer.append(mean_shear_error)
+                    max_shear_error_buffer.append(max_shear_error)
+                elif mean_normal_error >= thresh:
+                    if len(mean_normal_error_buffer) < 10:
                         kp = self._force_params.get("kp_fast", 8)
                     else:
                         kp = self._force_params.get("kp_slow", 0.005)
                         print("entered slow mode many times, staying slow")
 
-                adjustment = kp * error_mean + kd * delta_error
+                adjustment = kp * mean_normal_error + kd * delta_mean_normal_error
                 self._adjust_gripper(-adjustment)
                 time.sleep(1)
                 print(
                     f"Gripper adjustment: {-adjustment:.4f} | "
-                    f"Error mean: {error_mean:.4f} | Target: {target_normal_max:.4f}"
+                    f"Error mean: {mean_normal_error:.4f} | Target: {target_mean_normal:.4f}"
                 )
 
     # -- Sensor output combination --------------------------------------------
@@ -314,8 +327,8 @@ class SparshForceController:
         d = ma - mi if ma != mi else 1e5
         return torch.clamp((x - mi) / d, 0.0, 1.0)
 
-    @staticmethod
     def _normal2mask(
+        self,
         heightmap: torch.Tensor,
         bg_template: torch.Tensor,
         b: int,
@@ -324,7 +337,9 @@ class SparshForceController:
     ) -> torch.Tensor:
         hm = heightmap.squeeze()[b:-b, b:-b] * 255
         hm[hm < clip] = 0
-        threshold = torch.clamp(torch.quantile(hm, 0.9) * r, 0, 240)
+        threshold = torch.clamp(
+            torch.quantile(hm, self._MASK_QUANTILE) * r, 0, self._MASK_THRESHOLD_CAP
+        )
         contact = hm > threshold
         mask = torch.zeros_like(bg_template, dtype=torch.bool)
         mask[b:-b, b:-b] = contact
@@ -526,11 +541,12 @@ def main():
         "kp_slow": 0.0025,
         "kp_fast": 4,
         "kd": 0.001,
-        "target_normal_max": 2 * (0.062 + 0.0042),
-        "target_shear_mean": 2 * (0.03 + 0.0042),
-        "target_shear_max": 2 * (0.25 + 0.03),
-        "delta_error_threshold": 0.005,
-        "delta_shear_error_threshold": 0.03,
+        "target_mean_normal": 0.062 + 0.0042,
+        "target_max_normal": 0.062 + 0.0042,
+        "target_mean_shear": 0.03 + 0.0042,
+        "target_max_shear": 0.25 + 0.03,
+        "delta_mean_shear_error_threshold": 0.005,
+        "delta_max_shear_error_threshold": 0.03,
         "error_threshold": 0.003,
     }
 

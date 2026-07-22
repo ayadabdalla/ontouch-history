@@ -27,11 +27,12 @@ FORCE_PARAMS = {
     "kp_slow": 0.0025,
     "kp_fast": 2,
     "kd": 0.001,
-    "target_normal_max": 2 * (0.061 + 0.0020),
-    "target_shear_mean": 2 * (0.03 + 0.0042),
-    "target_shear_max": 2 * (0.25 + 0.03),
-    "delta_error_threshold": 0.005,
-    "delta_shear_error_threshold": 0.03,
+    "target_mean_normal": 0.061 + 0.0020,
+    "target_max_normal": 0.061 + 0.0020,
+    "target_mean_shear": 0.03 + 0.0042,
+    "target_max_shear": 0.25 + 0.03,
+    "delta_mean_shear_error_threshold": 0.005,
+    "delta_max_shear_error_threshold": 0.03,
     "error_threshold": 0.003,
 }
 
