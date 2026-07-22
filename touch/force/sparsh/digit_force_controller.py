@@ -275,20 +275,6 @@ class SparshForceController:
                     f"Error mean: {error_mean:.4f} | Target: {target_normal_max:.4f}"
                 )
 
-    def run_model(self, max_steps: Optional[int] = None) -> dict:
-        """
-        Wrapper around run() that returns a result dict compatible with the
-        collection script's _run_force_model() handler.
-
-        Returns:
-            {
-                "tactile_images": list[list[np.ndarray]],  # per-frame, per-sensor
-                "force_logs":     list[dict],               # reserved for future logging
-            }
-        """
-        tactile_images = self.run(max_steps=max_steps)
-        return {"tactile_images": tactile_images, "force_logs": []}
-
     # -- Sensor output combination --------------------------------------------
 
     def _combine_outputs(self, sensor_outputs: dict, key: str) -> torch.Tensor:

@@ -151,7 +151,7 @@ class RobotInteractiveController:
         self.current_depth_data: Optional[np.ndarray] = None
         self.running: bool = False
         self.current_color_image: Optional[np.ndarray] = None
-        self.active_camera: str = "rs_D405"
+        self.active_camera: str = "orbbec"
 
         # Camera images
         self.camera_images: Dict[str, np.ndarray] = {}
@@ -301,6 +301,19 @@ class RobotInteractiveController:
                     digit.connect()
                     self.digit_sensors[side] = digit
                     print(f"Digit sensor {side} ({serial}) connected successfully")
+
+                    intensity = self.cfg.get("DIGIT_INTENSITY", None)
+                    if intensity is not None:
+                        try:
+                            digit.set_intensity_rgb(
+                                intensity.r, intensity.g, intensity.b
+                            )
+                            print(
+                                f"Set digit_{side} intensity to "
+                                f"({intensity.r}, {intensity.g}, {intensity.b})"
+                            )
+                        except Exception as e:
+                            print(f"Warning: Failed to set intensity for digit_{side}: {e}")
                 except Exception as e:
                     print(f"Warning: Failed to initialize digit sensor {serial}: {e}")
 
@@ -498,6 +511,9 @@ class RobotInteractiveController:
                             cv2.imshow("Force Controller Camera", img)
                     except Exception:
                         pass
+
+                    if self.enable_recording:
+                        self._record_frame()
 
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord('s'):     # <-- Stop force controller hotkey
@@ -1032,6 +1048,19 @@ class RobotInteractiveController:
 
         return depth_colormap
 
+    @staticmethod
+    def _depth_to_meters(raw_depth, scale: float):
+        """Convert a raw depth value to meters given a camera's depth scale.
+
+        Depth scale conventions differ by camera driver: some report a
+        divisor (e.g. 1000 for mm-per-meter) while others report a
+        multiplier (e.g. RealSense's meters-per-unit, ~1e-4). Since a
+        divisor is always >= 1 and a multiplier is always < 1 for real
+        sensors, branching on that avoids hardcoding which convention a
+        given camera uses.
+        """
+        return raw_depth * scale if scale < 1.0 else raw_depth / scale
+
     def _record_frame(self):
         """Record current frame data from all cameras."""
         try:
@@ -1296,16 +1325,15 @@ class RobotInteractiveController:
             scale = self.camera_depth_data_scale.get(self.active_camera)
             print(f"Using scale: {scale} for camera: {self.active_camera}")
 
+            depth_m = self._depth_to_meters(pixel_z, scale)
             translation = [
                 (pixel_x - self.cfg.CAMERA_INTRINSICS[self.active_camera]["cx"])
-                * pixel_z
-                / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fx"]
-                / scale,
+                * depth_m
+                / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fx"],
                 (pixel_y - self.cfg.CAMERA_INTRINSICS[self.active_camera]["cy"])
-                * pixel_z
-                / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fy"]
-                / scale,
-                pixel_z / scale,
+                * depth_m
+                / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fy"],
+                depth_m,
             ]
 
             # Apply camera extrinsics
@@ -1337,23 +1365,15 @@ class RobotInteractiveController:
 
     def _run_force_model(self):
         # this runs in a background thread
-        result = self.force_controller.run_model()
-        tactile_images = result.get("tactile_images", [])
-        force_logs = result.get("force_logs", [])
+        tactile_images = self.force_controller.run()
 
-        if self.force_start_frame_idx is not None:
-            for log_entry in force_logs:
-                log_entry["frame_index"] = self.force_start_frame_idx
-
-        # Store force logs into recordings if enabled
+        # Store tactile images into recordings if enabled
         if self.enable_recording and self.recordings is not None:
-            self.recordings.setdefault("force_logs", [])
-            self.recordings["force_logs"].extend(force_logs)
             self.recordings.setdefault("sparsh_tactile_images", [])
             self.recordings["sparsh_tactile_images"].extend(tactile_images)
 
-        # Hand the full result back to the main loop (we only use it as a signal)
-        self._force_queue.put(result)
+        # Hand the result back to the main loop (we only use it as a signal)
+        self._force_queue.put(tactile_images)
 
     def _handle_keyboard_input(self, key: int) -> bool:
         """Handle keyboard input for robot control. Returns True to continue, False to quit."""
@@ -1738,20 +1758,19 @@ class RobotInteractiveController:
                 )
 
 
-                scale =  self.camera_depth_data_scale.get(self.active_camera, 1000.0)
+                scale = self.camera_depth_data_scale.get(self.active_camera, 1000.0)
 
                 # Calculate 3D position
+                depth_m = self._depth_to_meters(pixel_z, scale)
                 translation = [
                     (pixel_x - self.cfg.CAMERA_INTRINSICS[self.active_camera]["cx"])
-                    * pixel_z
-                    / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fx"]
-                    / scale,
+                    * depth_m
+                    / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fx"],
                     (pixel_y - self.cfg.CAMERA_INTRINSICS[self.active_camera]["cy"])
-                    * pixel_z
-                    / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fy"]
-                    / scale,
-                    pixel_z / scale,
-                ]  # TODO: remove scale hardcode
+                    * depth_m
+                    / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fy"],
+                    depth_m,
+                ]
 
                 # Apply camera extrinsics
                 current_translation = (
@@ -1952,7 +1971,7 @@ def main():
     )
     cfg = OmegaConf.load("collection/cfg/interactive_controller_cfg.yaml")
     controller = RobotInteractiveController(cfg=cfg)
-    sparsh_cfg = OmegaConf.load("touch/force/sparsh/cfg/force_estimation.yaml")
+    sparsh_cfg = OmegaConf.load("touch/force/sparsh/cfg/sparsh_checkpoints.yaml")
     controller.run(sparsh_cfg)
 
 
