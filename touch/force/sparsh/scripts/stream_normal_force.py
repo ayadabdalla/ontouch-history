@@ -87,6 +87,13 @@ def main():
                         "(only with --serial)")
     p.add_argument("--robot-url",type=str,default="http://10.42.0.175:9000/RPC2",help="Franka RPC server URL",)
     p.add_argument("--log-dir",type=Path,default=Path("force_logs"),help="Directory for synchronized force CSV logs",)
+    p.add_argument(
+    "--fruit",
+    type=str,
+    default=None,
+    help="Optional fruit name. When provided, outputs are saved under "
+         "<log-dir>/<fruit-name>/",
+)
     args = p.parse_args()
 
     if bool(args.serial) == bool(args.zmq):
@@ -194,6 +201,15 @@ def main():
     #creating a log file, initializing it here
     # Create the log directory and initialize the CSV file
     log_dir = args.log_dir
+
+    if args.fruit:
+        fruit_name = args.fruit.strip().replace(" ", "_")
+
+        if not fruit_name:
+            p.error("--fruit must contain a valid fruit name")
+
+        log_dir = log_dir / fruit_name
+
     log_dir.mkdir(parents=True, exist_ok=True)
 
     experiment_name = datetime.now().strftime("%Y%m%d_%H%M%S")
