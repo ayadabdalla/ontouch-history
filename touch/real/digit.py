@@ -27,7 +27,7 @@ _RECONNECT_MAX_DELAY  = 5.0
 _STALE_WINDOW_SEC     = 1.0
 _FRAME_NONE_BUDGET    = 5
 _CAP_WAIT_TIMEOUT_SEC = 5.0
-_ROLL_SHIFT_TOL_ROWS  = 4     # row-profile shift beyond this → frame considered rolled
+_ROLL_SHIFT_TOL_ROWS  = 10     # row-profile shift beyond this → frame considered rolled
 _ROLL_BUDGET          = 3     # consecutive rolled frames before stream reinit
 _ROLL_REF_EMA         = 0.02  # reference profile update rate on good frames
 

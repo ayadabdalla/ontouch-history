@@ -463,6 +463,7 @@ def demo(
         Configured SparshForceController (already running if run_model=True).
     """
     force_model = SparshForceEstimatorProcess(
+        
         task_checkpoint=sparsh_cfg.task_checkpoint,
         encoder_checkpoint=sparsh_cfg.encoder_checkpoint,
         encoder_type=sparsh_cfg.get("encoder_type", "dino"),
