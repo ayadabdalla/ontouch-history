@@ -38,7 +38,7 @@ CKPT_DIR = Path("/models/sparsh/checkpoints")
 CONTACT_THRESHOLD = 0.017   # avg-image std-dev below this → no contact
 DISPLAY_SIZE = (240, 320)   # (W, H) for each panel — matches the portrait-rotated Sparsh input aspect
 MASK_BORDER, MASK_RATIO, MASK_CLIP = 15, 1.0, 50   # same constants SparshForceController.run() uses
-GRIPPER_INCREMENT = 0.001
+GRIPPER_INCREMENT = 0.002
 
 
 serial_numbers = {
@@ -150,6 +150,7 @@ def main():
         sensors = [RemoteDigitSensor(host=h, port=port) for h, port in endpoints]
     else:
         print(f"\nConnecting to sensor(s): {args.serial} ...")
+        breakpoint()
         sensors = [DigitSensor(serial=s, intensity_rgb=intensity_rgb[i],
                                capture_cpu=args.capture_cpu, fps=args.fps)
                    for i, s in enumerate(args.serial)]
@@ -214,9 +215,15 @@ def main():
 
     experiment_name = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    log_file_path = log_dir / f"force_log_{experiment_name}.csv"
+    log_files_dir = log_dir / "log_files"
+    digit_frames_dir = log_dir / "digit_frames"
 
-    digit_frame_dir = log_dir / f"digit_frames_{experiment_name}"
+    log_files_dir.mkdir(parents=True, exist_ok=True)
+    digit_frames_dir.mkdir(parents=True, exist_ok=True)
+
+    log_file_path = log_files_dir / f"force_log_{experiment_name}.csv"
+
+    digit_frame_dir = digit_frames_dir / f"digit_frames_{experiment_name}"
     digit_frame_dir.mkdir(parents=True, exist_ok=True)
 
     for sensor_index in range(len(sensors)):

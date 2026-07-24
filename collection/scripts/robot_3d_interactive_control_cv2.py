@@ -283,6 +283,7 @@ class RobotInteractiveController:
             # Initialize digit sensors (local USB or remote RPC)
             sensor_host: Optional[str] = self.cfg.get("sensor_host", None)
             sensor_port: int = self.cfg.get("sensor_port", 9100)
+            digit_intensity_rgb = (0, 15, 15)
             if sensor_host:
                 print(
                     f"Initializing digit sensors via RPC server at "
@@ -298,8 +299,9 @@ class RobotInteractiveController:
                             port=sensor_port,
                         )
                     else:
-                        digit = DigitSensor(serial, name=f"digit_{side}")
+                        digit = DigitSensor(serial, name=f"digit_{side}", intensity_rgb=digit_intensity_rgb)
                     digit.connect()
+                    digit.set_intensity_rgb(*digit_intensity_rgb)
                     self.digit_sensors[side] = digit
                     print(f"Digit sensor {side} ({serial}) connected successfully")
                 except Exception as e:
