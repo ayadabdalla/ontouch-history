@@ -1330,6 +1330,8 @@ class RobotInteractiveController:
                     "orientation": current_rotation.tolist(),
                 },
             )
+            if "error" in result.keys() and result["error"] is not None:
+                result = self.robot.call("automatic_error_recovery")
             print(result)
 
         except Exception as e:
@@ -1780,13 +1782,16 @@ class RobotInteractiveController:
                 return True
 
             # Execute movement
+            
             result = self.robot.call(
-                "set_cartesian_position",
-                {
-                    "position": current_translation.tolist(),
-                    "orientation": current_rotation.tolist(),
-                },
+            "set_cartesian_position",
+            {
+                "position": current_translation.tolist(),
+                "orientation": current_rotation.tolist(),
+            },
             )
+            if "error" in result.keys() and result["error"] is not None:
+                result = self.robot.call("automatic_error_recovery")
             print(result)
 
         except Exception as e:
