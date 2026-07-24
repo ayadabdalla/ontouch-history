@@ -151,7 +151,7 @@ class RobotInteractiveController:
         self.current_depth_data: Optional[np.ndarray] = None
         self.running: bool = False
         self.current_color_image: Optional[np.ndarray] = None
-        self.active_camera: str = "rs_D405"
+        self.active_camera: str = "orbbec"
 
         # Camera images
         self.camera_images: Dict[str, np.ndarray] = {}
@@ -301,6 +301,19 @@ class RobotInteractiveController:
                     digit.connect()
                     self.digit_sensors[side] = digit
                     print(f"Digit sensor {side} ({serial}) connected successfully")
+
+                    intensity = self.cfg.get("DIGIT_INTENSITY", None)
+                    if intensity is not None:
+                        try:
+                            digit.set_intensity_rgb(
+                                intensity.r, intensity.g, intensity.b
+                            )
+                            print(
+                                f"Set digit_{side} intensity to "
+                                f"({intensity.r}, {intensity.g}, {intensity.b})"
+                            )
+                        except Exception as e:
+                            print(f"Warning: Failed to set intensity for digit_{side}: {e}")
                 except Exception as e:
                     print(f"Warning: Failed to initialize digit sensor {serial}: {e}")
 
@@ -492,12 +505,26 @@ class RobotInteractiveController:
                             None
                         )
                         if cam is not None:
+                            # _process_all_frames() is what normally refreshes
+                            # camera_images, but it's skipped while force_mode is
+                            # True — pull a fresh frame for just the displayed
+                            # camera here so this window doesn't stay frozen.
+                            if cam == "orbbec":
+                                fresh, _, _ = self.orbbec_camera.get_aligned_rgbd()
+                            else:
+                                fresh, _, _ = self.realsense_cameras[cam].get_aligned_rgbd()
+                            if fresh is not None:
+                                self.camera_images[cam] = fresh
+
                             img = self.camera_images[cam]
                             if cam.startswith("rs"):
                                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
                             cv2.imshow("Force Controller Camera", img)
                     except Exception:
                         pass
+
+                    if self.enable_recording:
+                        self._record_frame()
 
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord('s'):     # <-- Stop force controller hotkey
@@ -1032,6 +1059,19 @@ class RobotInteractiveController:
 
         return depth_colormap
 
+    @staticmethod
+    def _depth_to_meters(raw_depth, scale: float):
+        """Convert a raw depth value to meters given a camera's depth scale.
+
+        Depth scale conventions differ by camera driver: some report a
+        divisor (e.g. 1000 for mm-per-meter) while others report a
+        multiplier (e.g. RealSense's meters-per-unit, ~1e-4). Since a
+        divisor is always >= 1 and a multiplier is always < 1 for real
+        sensors, branching on that avoids hardcoding which convention a
+        given camera uses.
+        """
+        return raw_depth * scale if scale < 1.0 else raw_depth / scale
+
     def _record_frame(self):
         """Record current frame data from all cameras."""
         try:
@@ -1065,10 +1105,24 @@ class RobotInteractiveController:
                 else:
                     self.recordings["rsD435_depth_scale"].append(None)
 
-                # robot/gripper state optional
-                self.recordings["robot_poses"].append(None)
-                self.recordings["robot_joint_states"].append(None)
-                self.recordings["gripper_widths"].append(None)
+                # robot/gripper state optional — NaN-shaped sentinels (not None) so
+                # these stay real numeric ndarrays; mixing None into an ndarray-valued
+                # field is what causes np.savez's inhomogeneous-shape crash.
+                self.recordings["robot_poses"].append(np.full((4, 4), np.nan))
+                self.recordings["robot_joint_states"].append(np.full(7, np.nan))
+                self.recordings["gripper_widths"].append(np.nan)
+
+                # Keep every other recording key index-aligned with timestamps even
+                # though force mode doesn't collect this data — None is safe here
+                # since these fields are scalars/dicts, not ndarrays (see save_recordings).
+                self.recordings["active_camera"].append(self.active_camera)
+                self.recordings["segmentation_masks"].append(None)
+                self.recordings["segmentation_points"].append(None)
+                self.recordings["orbbec_color_images"].append(None)
+                self.recordings["orbbec_depth_data"].append(None)
+                self.recordings["rsD405_color_images"].append(None)
+                self.recordings["rsD405_depth_data"].append(None)
+                self.recordings["rsD405_depth_scale"].append(np.nan)
 
                 self.current_frame_idx += 1
                 return
@@ -1296,16 +1350,15 @@ class RobotInteractiveController:
             scale = self.camera_depth_data_scale.get(self.active_camera)
             print(f"Using scale: {scale} for camera: {self.active_camera}")
 
+            depth_m = self._depth_to_meters(pixel_z, scale)
             translation = [
                 (pixel_x - self.cfg.CAMERA_INTRINSICS[self.active_camera]["cx"])
-                * pixel_z
-                / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fx"]
-                / scale,
+                * depth_m
+                / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fx"],
                 (pixel_y - self.cfg.CAMERA_INTRINSICS[self.active_camera]["cy"])
-                * pixel_z
-                / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fy"]
-                / scale,
-                pixel_z / scale,
+                * depth_m
+                / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fy"],
+                depth_m,
             ]
 
             # Apply camera extrinsics
@@ -1339,23 +1392,15 @@ class RobotInteractiveController:
 
     def _run_force_model(self):
         # this runs in a background thread
-        result = self.force_controller.run_model()
-        tactile_images = result.get("tactile_images", [])
-        force_logs = result.get("force_logs", [])
+        tactile_images = self.force_controller.run()
 
-        if self.force_start_frame_idx is not None:
-            for log_entry in force_logs:
-                log_entry["frame_index"] = self.force_start_frame_idx
-
-        # Store force logs into recordings if enabled
+        # Store tactile images into recordings if enabled
         if self.enable_recording and self.recordings is not None:
-            self.recordings.setdefault("force_logs", [])
-            self.recordings["force_logs"].extend(force_logs)
             self.recordings.setdefault("sparsh_tactile_images", [])
             self.recordings["sparsh_tactile_images"].extend(tactile_images)
 
-        # Hand the full result back to the main loop (we only use it as a signal)
-        self._force_queue.put(result)
+        # Hand the result back to the main loop (we only use it as a signal)
+        self._force_queue.put(tactile_images)
 
     def _handle_keyboard_input(self, key: int) -> bool:
         """Handle keyboard input for robot control. Returns True to continue, False to quit."""
@@ -1740,20 +1785,19 @@ class RobotInteractiveController:
                 )
 
 
-                scale =  self.camera_depth_data_scale.get(self.active_camera, 1000.0)
+                scale = self.camera_depth_data_scale.get(self.active_camera, 1000.0)
 
                 # Calculate 3D position
+                depth_m = self._depth_to_meters(pixel_z, scale)
                 translation = [
                     (pixel_x - self.cfg.CAMERA_INTRINSICS[self.active_camera]["cx"])
-                    * pixel_z
-                    / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fx"]
-                    / scale,
+                    * depth_m
+                    / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fx"],
                     (pixel_y - self.cfg.CAMERA_INTRINSICS[self.active_camera]["cy"])
-                    * pixel_z
-                    / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fy"]
-                    / scale,
-                    pixel_z / scale,
-                ]  # TODO: remove scale hardcode
+                    * depth_m
+                    / self.cfg.CAMERA_INTRINSICS[self.active_camera]["fy"],
+                    depth_m,
+                ]
 
                 # Apply camera extrinsics
                 current_translation = (
@@ -1877,8 +1921,23 @@ class RobotInteractiveController:
                 os.makedirs(experiment_dir, exist_ok=True)
             filename = os.path.join(experiment_dir, filename)
 
+            # Image/depth fields legitimately mix None (frame not captured that
+            # step, e.g. during force mode) with ndarrays of real frames. Left to
+            # its own inference, np.savez raises "inhomogeneous shape" on that mix
+            # (numpy starts inferring a numeric sub-array shape from the ndarrays,
+            # then chokes on None). Build these explicitly as object arrays instead.
+            object_dtype_keys = [
+                "orbbec_color_images", "orbbec_depth_data",
+                "rsD435_color_images", "rsD435_depth_data",
+                "rsD405_color_images", "rsD405_depth_data",
+            ] + [f"digit_{side}_frames" for side in self.digit_sensors]
+            to_save = dict(self.recordings)
+            for key in object_dtype_keys:
+                if key in to_save:
+                    to_save[key] = np.array(to_save[key], dtype=object)
+
             # Save recordings
-            np.savez_compressed(filename, **self.recordings)
+            np.savez_compressed(filename, **to_save)
             print(f"Recordings saved to {filename}")
             try:
                 if "force_logs" in self.recordings:
@@ -1957,7 +2016,7 @@ def main():
     )
     cfg = OmegaConf.load("collection/cfg/interactive_controller_cfg.yaml")
     controller = RobotInteractiveController(cfg=cfg)
-    sparsh_cfg = OmegaConf.load("touch/force/sparsh/cfg/force_estimation.yaml")
+    sparsh_cfg = OmegaConf.load("touch/force/sparsh/cfg/sparsh_checkpoints.yaml")
     controller.run(sparsh_cfg)
 
 

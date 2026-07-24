@@ -3,6 +3,8 @@
 # This source code is licensed under the CC-BY-NC 4.0 license found in the
 # LICENSE file in the root directory of this source tree.
 
+import hashlib
+import time
 from collections import deque
 from typing import Optional, Tuple
 
@@ -13,6 +15,10 @@ from PIL import Image
 from torchvision import transforms
 
 from touch.base import TactileSensorInterface
+
+
+def _fingerprint(frame: np.ndarray) -> str:
+    return hashlib.sha1(frame.tobytes()).hexdigest()
 
 
 def get_resize_transform(img_size: Tuple[int, int]):
@@ -73,6 +79,7 @@ class SparshInputBuilder:
         out_format: str = "concat_ch_img",
         enhance: bool = False,
         bg: Optional[np.ndarray] = None,
+        stale_after: float = 1.0,
     ):
         """
         Args:
@@ -85,6 +92,13 @@ class SparshInputBuilder:
             enhance: Apply contrast/brightness enhancement on the diff image.
             bg: Pre-captured background frame. If None, one frame is captured
                 from the sensor at construction time.
+            stale_after: Seconds of byte-identical frames before is_stale()
+                reports True. Catches a dead sensor even when the transport
+                keeps delivering messages/sequence numbers on a frozen image
+                (e.g. DigitSensor's capture thread re-publishing its last
+                cached frame while it reconnects in the background, or a
+                RemoteDigitSensor whose server-side sensor went the same way —
+                neither surfaces as a missing frame).
         """
         if out_format not in self._VALID_FORMATS:
             raise ValueError(
@@ -102,6 +116,10 @@ class SparshInputBuilder:
         self.transform_resize = get_resize_transform(img_size)
         self.tactile_window: deque = deque(maxlen=6)
 
+        self._stale_after = stale_after
+        self._last_fp: Optional[str] = None
+        self._last_change_t: float = time.monotonic()
+
         # Capture background before filling the window so that background
         # subtraction in _build_tensors uses a clean no-contact reference.
         self.bg = bg if bg is not None else self.get_image()
@@ -109,6 +127,19 @@ class SparshInputBuilder:
         # Pre-fill the sliding window so _build_tensors can always index it.
         while len(self.tactile_window) < self.tactile_window.maxlen:
             self.get_image()
+
+    # -- Liveness ---------------------------------------------------------------
+
+    def _update_liveness(self, frame: np.ndarray) -> None:
+        fp = _fingerprint(frame)
+        now = time.monotonic()
+        if fp != self._last_fp:
+            self._last_fp = fp
+            self._last_change_t = now
+
+    def is_stale(self) -> bool:
+        """True if the last frame content hasn't changed in over stale_after seconds."""
+        return (time.monotonic() - self._last_change_t) > self._stale_after
 
     # -- Image capture --------------------------------------------------------
 
@@ -129,6 +160,7 @@ class SparshInputBuilder:
         """Capture one frame, process it, and append it to the sliding window."""
         img = self._process_image(self._sensor.get_frame())
         self.tactile_window.append(img)
+        self._update_liveness(img)
         return img
 
     # -- Model inputs ---------------------------------------------------------
