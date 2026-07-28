@@ -2,16 +2,17 @@
 retrieve_closest_frame_with_highest_n_per_camera.py
 
 For every extracted recording under the data root, and for each camera
-(orbbec, rs_D405, rs_D435), find the frame with the highest distance-normalised
-mask coverage and save the corresponding color image, depth array, and mask to
-a per-recording output folder.
+(orbbec, rs_D405, rs_D435): among frames whose mask is close to the
+recording's largest visible size for that camera, shortlist the closest few
+to the camera and keep the least blurry of those. Save the corresponding
+color image, depth array, and mask to a per-recording output folder.
 
-See README.md (Step 1 — Best-frame selection) for the scoring formula, blur
-gating, and known assumptions.
+See README.md (Step 1 — Best-frame selection) for the selection rule and
+known assumptions.
 
 Output layout per recording:
     <recording_dir>/threed_object/
-        best_frames.json          – frame indices + raw/normalised scores per camera
+        best_frames.json          – frame indices + mask size / depth per camera
         {cam}_color.png
         {cam}_depth.npy
         {cam}_mask.png
@@ -32,22 +33,48 @@ DATA_ROOT = cfg.data_root
 OVERWRITE = bool(OmegaConf.select(cfg, "overwrite", default=False))
 OUTPUT_SUBDIR = "threed_object"
 
-# Among frames whose normalised score is within this fraction of the best,
-# prefer the one with the most raw mask pixels (closest perspective).
-CLOSE_SCORE_FRACTION = 0.10
+# A candidate frame's mask must be at least this fraction of the recording's
+# reference "largest visible" size (see MASK_SIZE_PERCENTILE below) to be
+# eligible — this is the visibility/occlusion gate.
+CLOSEST_MASK_FRACTION = float(OmegaConf.select(cfg, "closest_mask_fraction", default=0.9))
+# Percentile (not the literal max) of raw mask pixel counts used as the
+# recording's reference "largest visible" size. A real large/unoccluded view
+# of the object recurs across a run of consecutive frames (the same pose
+# held for several frames), so it survives a high percentile. A single
+# frame's segmentation glitch (mask spuriously covering far more than the
+# object for one frame) does not recur and gets excluded by the percentile
+# instead of setting an unreachable bar for every other frame.
+MASK_SIZE_PERCENTILE = float(OmegaConf.select(cfg, "mask_size_percentile", default=99.0))
 
-# How many lower-score frames to scan (in score order) when every close-score
-# candidate turns out to be blurry.
-BLUR_MAX_CANDIDATES = int(OmegaConf.select(cfg, "blur_max_candidates", default=25))
-# A candidate must reach at least this fraction of the sharpest variance-of-
-# Laplacian seen in its candidate pool to count as "sharp" (absolute variance
-# is not comparable across cameras/resolutions or tiny mask crops, so the
-# threshold is calibrated per recording/camera instead of a fixed constant).
-BLUR_RELATIVE_FRACTION = float(OmegaConf.select(cfg, "blur_relative_fraction", default=0.85))
-# Absolute sanity floor (rejects a degenerate/unreadable crop even if it's the
-# "sharpest" in an otherwise uniformly bad pool).
-BLUR_ABS_FLOOR = float(OmegaConf.select(cfg, "blur_abs_floor", default=5.0))
-# Padding (pixels) added around the mask bounding box before measuring blur.
+# Of the eligible frames, how many of the closest (by mean depth) to compare
+# for blur before picking one. Being closest doesn't guarantee being sharp —
+# the object can be caught mid-motion right as it passes through its closest
+# point — so we shortlist a handful of near-closest candidates and let
+# sharpness break the tie, instead of trusting depth alone.
+N_CLOSEST_CANDIDATES = int(OmegaConf.select(cfg, "n_closest_candidates", default=5))
+# Reference size (long side, px) every masked crop is resized to before
+# measuring variance-of-Laplacian. Raw variance-of-Laplacian isn't
+# comparable across differently-sized masks: the same real focus quality
+# reads as smaller variance the more pixels the object's texture is spread
+# over, and larger for a tiny mask. Resizing every crop to a common
+# reference size removes that scale dependence.
+BLUR_SHARPNESS_REF_SIZE = int(OmegaConf.select(cfg, "blur_sharpness_ref_size", default=200))
+# Erosion radius (px, at the resized reference scale) stripped from the mask
+# boundary before pooling the Laplacian variance. Resizing blends
+# neighbouring pixels via interpolation, so a bright object just outside the
+# mask (a gripper LED, a specular highlight) can bleed into the resampled
+# pixels just inside it, inflating variance from boundary contamination
+# rather than genuine object texture. Eroding the boundary ring out keeps
+# the statistic restricted to interior texture.
+BLUR_SHARPNESS_ERODE_PX = int(OmegaConf.select(cfg, "blur_sharpness_erode_px", default=2))
+# Padding (px) added around the mask bounding box before resizing. Without
+# it, the resize has no real neighbouring pixels near the mask boundary to
+# sample and border-replicates the crop's own edge instead — that synthetic
+# extension turned out to *not* be removed by the erosion above (verified:
+# dropping this padding let a motion-blurred, LED-adjacent frame outscore a
+# genuinely sharp one again). The erosion above then strips out whichever
+# contamination the padding brought in (real LEDs) or the crop edge would
+# have introduced on its own.
 BLUR_MASK_PAD_PX = int(OmegaConf.select(cfg, "blur_mask_pad_px", default=15))
 
 # cam_key -> (color_images_dir, depth_npy_rel, depth_scale_rel | None)
@@ -107,9 +134,10 @@ def depth_to_meters(depth_raw: np.ndarray, scale) -> np.ndarray:
     return depth_raw.astype(np.float32) * metres_per_unit
 
 
-def compute_scores(masks: np.ndarray, depth_all: np.ndarray, depth_scales) -> np.ndarray:
+def compute_mean_depths(masks: np.ndarray, depth_all: np.ndarray, depth_scales) -> np.ndarray:
     """
-    Returns a (N,) score array: n_valid_pixels × mean_depth_metres².
+    Returns a (N,) array of mean depth (metres) over each frame's valid
+    masked pixels; np.inf where the frame has no mask or no valid depth.
 
     masks        : (N, H, W) uint8
     depth_all    : (N, H, W) raw depth
@@ -118,7 +146,7 @@ def compute_scores(masks: np.ndarray, depth_all: np.ndarray, depth_scales) -> np
                    or None for orbbec (mm → m via 1e-3)
     """
     N = len(masks)
-    scores = np.zeros(N, dtype=np.float64)
+    mean_depths = np.full(N, np.inf, dtype=np.float64)
     for t in range(N):
         if masks[t] is None:
             continue
@@ -130,34 +158,23 @@ def compute_scores(masks: np.ndarray, depth_all: np.ndarray, depth_scales) -> np
         )
         depth_m = depth_to_meters(depth_all[t], scale_t)
         valid = binary & (depth_m > 0)
-        if not valid.any():
-            # Fall back to raw pixel count (no depth info for this frame)
-            scores[t] = float(binary.sum())
-            continue
-        mean_d = depth_m[valid].mean()
-        scores[t] = float(valid.sum()) * mean_d ** 2
-    return scores
+        if valid.any():
+            mean_depths[t] = depth_m[valid].mean()
+    return mean_depths
 
 
-def masked_sharpness(color_path: str, mask, pad: int = BLUR_MASK_PAD_PX) -> float:
+def masked_sharpness(color_path: str, mask, pad: int = BLUR_MASK_PAD_PX,
+                      ref_size: int = BLUR_SHARPNESS_REF_SIZE,
+                      erode_px: int = BLUR_SHARPNESS_ERODE_PX) -> float:
     """
     Blur metric restricted to the object: variance of the Laplacian of the
-    grayscale image, pooled only over pixels the mask actually covers. Higher
-    is sharper.
-
-    Measuring over the whole frame is misleading here — static, high-contrast
-    background clutter (robot arm, tripod, gripper LEDs, black/white
-    background) produces a large Laplacian response regardless of whether the
-    object itself is motion-blurred, since the object's mask is often a small
-    fraction of the frame. Cropping to the mask's bounding box alone is not
-    enough either: a rectangular bbox around a non-rectangular mask still
-    includes plenty of background pixels near the object (e.g. a bright
-    gripper LED sitting just outside a round fruit's silhouette but inside
-    its bbox), and that was enough by itself to make an actually-blurry frame
-    register as the sharpest in its pool. `pad` is applied only to give the
-    Laplacian convolution context near the mask boundary (avoids edge-of-crop
-    artifacts) — the variance itself is pooled strictly over mask==True
-    pixels, so nothing outside the object's own silhouette can contribute.
+    grayscale image, pooled only over pixels the mask covers. Higher is
+    sharper. The mask's padded bounding box is resized to a fixed reference
+    size first (raw variance-of-Laplacian isn't comparable across
+    differently-sized masks — see BLUR_SHARPNESS_REF_SIZE above), then a
+    boundary ring is eroded off after resizing to strip out interpolation
+    bleed from bright background just outside the mask (see
+    BLUR_SHARPNESS_ERODE_PX and BLUR_MASK_PAD_PX above).
     """
     img = cv2.imread(color_path, cv2.IMREAD_GRAYSCALE)
     if img is None:
@@ -172,62 +189,62 @@ def masked_sharpness(color_path: str, mask, pad: int = BLUR_MASK_PAD_PX) -> floa
     crop_mask = binary[y0:y1 + 1, x0:x1 + 1]
     if crop.size == 0:
         return 0.0
-    lap = cv2.Laplacian(crop, cv2.CV_64F)
-    object_pixels = lap[crop_mask]
+    h, w = crop.shape
+    scale = ref_size / max(h, w)
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    new_w, new_h = max(1, round(w * scale)), max(1, round(h * scale))
+    crop_r = cv2.resize(crop, (new_w, new_h), interpolation=interp)
+    mask_r = cv2.resize(crop_mask.astype(np.uint8), (new_w, new_h),
+                         interpolation=cv2.INTER_NEAREST)
+    if erode_px > 0:
+        kernel = np.ones((erode_px * 2 + 1, erode_px * 2 + 1), np.uint8)
+        eroded = cv2.erode(mask_r, kernel)
+        if eroded.any():
+            mask_r = eroded
+    mask_r = mask_r.astype(bool)
+    lap = cv2.Laplacian(crop_r, cv2.CV_64F)
+    object_pixels = lap[mask_r]
     return float(object_pixels.var()) if object_pixels.size else float(lap.var())
 
 
-def select_sharp_frame(scores: np.ndarray, raw_n_all: np.ndarray, masks, rec_dir: str, color_dir: str):
+def select_closest_frame(raw_n_all: np.ndarray, mean_depths: np.ndarray, masks, rec_dir: str, color_dir: str):
     """
-    Pick the best frame among those with mask score close to the max, rejecting
-    blurry frames along the way. Within the close-score set, candidates are
-    tried in order of raw pixel count (closest perspective first, matching the
-    non-blur-aware ordering). If every close-score frame is blurry, the search
-    widens to the next `BLUR_MAX_CANDIDATES` frames by score.
+    Among frames whose mask is at least CLOSEST_MASK_FRACTION of the
+    recording's reference "largest visible" size (see MASK_SIZE_PERCENTILE
+    above), shortlist the N_CLOSEST_CANDIDATES closest to the camera and
+    return the least blurry of those. Being closest doesn't guarantee being
+    sharp — the object can be caught mid-motion right at its closest point —
+    so sharpness breaks the tie among a handful of near-closest candidates
+    rather than trusting depth alone.
 
-    "Sharp enough" is relative, not an absolute constant: sharpness is
-    measured for every candidate in the combined pool (close-score set +
-    widened score-order set), and a candidate must reach at least
-    `BLUR_RELATIVE_FRACTION` of the pool's best sharpness (with an absolute
-    `BLUR_ABS_FLOOR` sanity check) to be accepted. Absolute variance-of-
-    Laplacian isn't comparable across cameras/resolutions or tiny mask crops,
-    so a fixed universal threshold either rejects nothing or rejects
-    everything depending on the recording.
-
-    Returns (frame_idx, raw_n, sharpness, used_fallback).
+    Falls back to the frame with the largest mask if no eligible frame has
+    valid depth, or if no frame has a mask at all.
     """
-    best_score = scores.max()
-    close = np.where(scores >= best_score * (1.0 - CLOSE_SCORE_FRACTION))[0]
-    close = close[np.argsort(-raw_n_all[close])]
+    valid = raw_n_all > 0
+    if not valid.any():
+        return int(np.argmax(raw_n_all))
 
-    order = np.argsort(-scores)
-    order = order[scores[order] > 0][:BLUR_MAX_CANDIDATES]
+    reference_size = np.percentile(raw_n_all[valid], MASK_SIZE_PERCENTILE)
+    threshold = CLOSEST_MASK_FRACTION * reference_size
 
-    pool = list(dict.fromkeys(int(i) for i in np.concatenate([close, order])))
+    eligible = np.where((raw_n_all >= threshold) & np.isfinite(mean_depths))[0]
+    if len(eligible) == 0:
+        # No candidate has usable depth: just take the largest mask.
+        return int(np.argmax(raw_n_all))
 
-    sharpness_by_idx = {}
-    for idx in pool:
+    closest = eligible[np.argsort(mean_depths[eligible])][:N_CLOSEST_CANDIDATES]
+
+    best_idx, best_sharpness = None, -1.0
+    for idx in closest:
+        idx = int(idx)
         color_path = os.path.join(rec_dir, color_dir, f"{idx:05d}.png")
         if not os.path.exists(color_path):
             continue
-        sharpness_by_idx[idx] = masked_sharpness(color_path, masks[idx])
+        sharpness = masked_sharpness(color_path, masks[idx])
+        if sharpness > best_sharpness:
+            best_idx, best_sharpness = idx, sharpness
 
-    if not sharpness_by_idx:
-        idx = int(close[0]) if len(close) else int(np.argmax(scores))
-        return idx, int(raw_n_all[idx]), 0.0, True
-
-    min_sharpness = max(BLUR_ABS_FLOOR, BLUR_RELATIVE_FRACTION * max(sharpness_by_idx.values()))
-
-    for candidates, is_fallback in ((close, False), (order, True)):
-        for idx in candidates:
-            idx = int(idx)
-            var = sharpness_by_idx.get(idx)
-            if var is not None and var >= min_sharpness:
-                return idx, int(raw_n_all[idx]), var, is_fallback
-
-    # Every candidate examined fell short: fall back to the sharpest one seen.
-    idx = max(sharpness_by_idx, key=sharpness_by_idx.get)
-    return idx, int(raw_n_all[idx]), sharpness_by_idx[idx], True
+    return best_idx if best_idx is not None else int(closest[0])
 
 
 def process_recording(rec_dir: str) -> None:
@@ -258,12 +275,13 @@ def process_recording(rec_dir: str) -> None:
             continue
 
         masks = masks_dict[cam_key]  # (N, H, W) uint8
+        raw_n_all = np.array([0 if m is None else int((m > 0).sum()) for m in masks], dtype=np.int64)
 
         depth_path = os.path.join(rec_dir, depth_rel)
         if not os.path.exists(depth_path):
-            print(f"  [warn] depth file not found, falling back to raw pixel count: {depth_path}")
+            print(f"  [warn] depth file not found, falling back to largest mask: {depth_path}")
             depth_all = None
-            depth_scales = None
+            mean_depths = np.full(len(masks), np.inf, dtype=np.float64)
         else:
             depth_all = np.load(depth_path, allow_pickle=True)
             if scale_rel is not None:
@@ -274,30 +292,15 @@ def process_recording(rec_dir: str) -> None:
                 )
             else:
                 depth_scales = None  # orbbec: handled as mm in depth_to_meters
+            mean_depths = compute_mean_depths(masks, depth_all, depth_scales)
 
-        if depth_all is not None:
-            scores = compute_scores(masks, depth_all, depth_scales)
-        else:
-            scores = np.array([float((m > 0).sum()) for m in masks])
-
-        raw_n_all = np.array([0 if m is None else int((m > 0).sum()) for m in masks], dtype=np.int64)
-
-        # Among frames with score within CLOSE_SCORE_FRACTION of the best,
-        # prefer the closest perspective (highest raw pixel count), skipping
-        # any candidate whose color image is blurry.
-        best_idx, raw_n, sharpness, used_blur_fallback = select_sharp_frame(
-            scores, raw_n_all, masks, rec_dir, color_dir
-        )
-        if used_blur_fallback:
-            print(f"  [warn] {cam_key}: preferred frames were blurry, fell back to frame {best_idx} "
-                  f"(sharpness={sharpness:.1f})")
+        best_idx = select_closest_frame(raw_n_all, mean_depths, masks, rec_dir, color_dir)
+        depth_m = mean_depths[best_idx]
 
         summary[cam_key] = {
             "frame_idx": best_idx,
-            "mask_n": raw_n,
-            "score": float(scores[best_idx]),
-            "sharpness": sharpness,
-            "blurry_fallback": used_blur_fallback,
+            "mask_n": int(raw_n_all[best_idx]),
+            "depth_m": float(depth_m) if np.isfinite(depth_m) else None,
         }
 
         # --- color image ---
@@ -317,8 +320,8 @@ def process_recording(rec_dir: str) -> None:
         mask_uint8 = (mask > 0).astype(np.uint8) * 255
         cv2.imwrite(os.path.join(out_dir, f"{cam_key}_mask.png"), mask_uint8)
 
-        print(f"  {cam_key}: frame {best_idx}, mask_n={raw_n}, score={scores[best_idx]:.4f}, "
-              f"sharpness={sharpness:.1f}")
+        depth_str = f"{depth_m:.3f}" if np.isfinite(depth_m) else "n/a"
+        print(f"  {cam_key}: frame {best_idx}, mask_n={raw_n_all[best_idx]}, depth={depth_str}")
 
     with open(os.path.join(out_dir, "best_frames.json"), "w") as f:
         json.dump(summary, f, indent=2)
