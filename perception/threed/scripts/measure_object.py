@@ -1,28 +1,19 @@
 #!/usr/bin/env python3
 """
-Measure the dimensions of an OBJ file along all axes and report the maximum.
+Measure the dimensions of an OBJ or PLY file along all axes and report the maximum.
 """
 import sys
 import numpy as np
+import open3d as o3d
 
 def measure_obj(filepath):
-    """Parse OBJ file and measure dimensions"""
-    vertices = []
-    
-    with open(filepath, 'r') as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith('v '):  # Vertex line
-                parts = line.split()
-                # Parse x, y, z coordinates
-                x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
-                vertices.append([x, y, z])
-    
-    if not vertices:
-        print("No vertices found in OBJ file!")
+    """Load a mesh (.obj or .ply, ASCII or binary) and measure dimensions"""
+    mesh = o3d.io.read_triangle_mesh(str(filepath))
+    vertices = np.asarray(mesh.vertices)
+
+    if len(vertices) == 0:
+        print("No vertices found in mesh file!")
         return
-    
-    vertices = np.array(vertices)
     
     # Calculate bounding box
     min_coords = vertices.min(axis=0)
@@ -32,7 +23,7 @@ def measure_obj(filepath):
     dimensions = max_coords - min_coords
     
     print(f"\n{'='*60}")
-    print(f"OBJ File: {filepath}")
+    print(f"Mesh File: {filepath}")
     print(f"{'='*60}")
     print(f"\nNumber of vertices: {len(vertices)}")
     print(f"\nBounding Box:")
@@ -60,6 +51,6 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         obj_file = sys.argv[1]
     else:
-        obj_file = "/mnt/air_lab_drive/ayad/ontouch_data/fruits/orange/orange_0/extracted_recording_1772020222/sam3d_mesh/mesh.obj"
+        obj_file = "/mnt/disk_air_fast_2/ayad/ontouch/data/apple/apple_0/extracted_recording_1784886064/threed_object/rs_D435/mesh.ply"
     
     measure_obj(obj_file)

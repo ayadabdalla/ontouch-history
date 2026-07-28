@@ -1,14 +1,40 @@
 import logging
 import os
+import zipfile
+from collections import deque
 import numpy as np
+import numpy.lib.format as npy_format
 import cv2
 from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional, List, Tuple
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import glob
 from omegaconf import OmegaConf
 
 logger = logging.getLogger(__name__)
+
+
+def _peek_npy_header(zf: zipfile.ZipFile, member: str) -> Tuple[Tuple[int, ...], np.dtype]:
+    """Read only a zip member's .npy header (shape/dtype), without touching its data."""
+    with zf.open(member) as f:
+        version = npy_format.read_magic(f)
+        if version == (1, 0):
+            shape, _, dtype = npy_format.read_array_header_1_0(f)
+        else:
+            shape, _, dtype = npy_format.read_array_header_2_0(f)
+    return shape, dtype
+
+
+def _open_npy_data_stream(zf: zipfile.ZipFile, member: str) -> "zipfile.ZipExtFile":
+    """Open a zip member positioned right after its .npy header, for sequential frame reads."""
+    f = zf.open(member)
+    version = npy_format.read_magic(f)
+    if version == (1, 0):
+        npy_format.read_array_header_1_0(f)
+    else:
+        npy_format.read_array_header_2_0(f)
+    return f
 
 
 class DataExporter(ABC):
@@ -24,29 +50,145 @@ class DataExporter(ABC):
 # cv2.imwrite expects BGR, so RealSense color images need conversion before saving.
 _RGB_COLOR_KEYS = {"rsD405_color_images", "rsD435_color_images"}
 
+# Shared with the streaming dispatch below so it makes the same PNG-vs-raw-array call
+# DataCollectionProcessor._get_exporter_for_data would make after a full load — key name
+# wins over shape (e.g. "robot_poses" is (N,4,4): last dim 4 would otherwise look image-like).
+_IMAGE_KEY_KEYWORDS = ('image', 'depth', 'color', 'rgb', 'camera', 'frame')
+_NUMERIC_KEY_KEYWORDS = ('pose', 'position', 'joint', 'angle', 'gripper', 'width', 'scale', 'timestamp')
+
+
+def _is_image_like(key: str, shape: Tuple[int, ...]) -> bool:
+    """PNG-vs-raw-array call, matching the two-stage routing _get_exporter_for_data made
+    after a full load: an image-keyword key (e.g. "depth") still only becomes PNGs if its
+    shape is actually image-shaped (ImageExporter.export's own check) — "orbbec_depth_data"
+    at (N,H,W) has no channel dim, so it stays raw despite matching "depth". A numeric-keyword
+    key (e.g. "pose") is always raw, regardless of shape — NumericDataExporter never checks it.
+    """
+    key_lower = key.lower()
+    if any(kw in key_lower for kw in _IMAGE_KEY_KEYWORDS):
+        return len(shape) == 4 or (len(shape) == 3 and shape[-1] in (1, 3, 4))
+    if any(kw in key_lower for kw in _NUMERIC_KEY_KEYWORDS):
+        return False
+    return len(shape) == 4 or (
+        len(shape) == 3 and shape[-1] in (1, 3, 4) and all(d > 10 for d in shape[:2])
+    )
+
 
 class ImageExporter(DataExporter):
     """Strategy for exporting image data."""
+
+    # Hard cap, not just a fallback: os.cpu_count() reports the HOST's core count
+    # even inside the devcontainer (rootless dockerd here has no cpuset support,
+    # so nothing fences the container's threads off from the same user-session
+    # cgroup dockerd itself lives in). Defaulting to all 128 host cores has taken
+    # dockerd down before; keep the default modest regardless of host size.
+    _DEFAULT_MAX_WORKERS = 8
+
+    def __init__(self, max_workers: Optional[int] = None, png_compression: int = 1):
+        self.max_workers = max_workers or self._DEFAULT_MAX_WORKERS
+        self.png_compression = png_compression
 
     def _to_bgr(self, img: np.ndarray, key: str) -> np.ndarray:
         if key in _RGB_COLOR_KEYS and img.ndim == 3 and img.shape[2] == 3:
             return cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
         return img
 
+    def _write_frame(self, img_path: Path, img: np.ndarray, key: str) -> None:
+        # Conversion happens here, inside the worker, so only `max_workers` frames
+        # are converted-and-resident at once instead of the whole recording at once.
+        img = self._to_bgr(img, key)
+        cv2.imwrite(str(img_path), img, [cv2.IMWRITE_PNG_COMPRESSION, self.png_compression])
+
+    def _export_frames(self, frames, output_path: Path, key: str) -> None:
+        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            futures = [
+                pool.submit(self._write_frame, output_path / f"{i:05d}.png", img, key)
+                for i, img in enumerate(frames)
+            ]
+            for future in futures:
+                future.result()
+
     def export(self, data: Any, output_path: Path, key: str) -> None:
         """Export image arrays as PNG files."""
         if isinstance(data, np.ndarray):
             if data.ndim == 4 or (data.ndim == 3 and data.shape[-1] in [1, 3, 4]):
-                for i, img in enumerate(data):
-                    img_path = output_path / f"{i:05d}.png"
-                    cv2.imwrite(str(img_path), self._to_bgr(img, key))
+                self._export_frames(data, output_path, key)
             else:
                 np.save(output_path / f"{key}.npy", data)
         elif isinstance(data, list):
-            for i, item in enumerate(data):
-                if isinstance(item, np.ndarray) and item.ndim >= 2 and item.shape[-1] in [1, 3, 4]:
-                    img_path = output_path / f"{i:05d}.png"
-                    cv2.imwrite(str(img_path), self._to_bgr(item, key))
+            frames = [item for item in data if isinstance(item, np.ndarray) and item.ndim >= 2 and item.shape[-1] in [1, 3, 4]]
+            self._export_frames(frames, output_path, key)
+
+
+class StreamingArrayExporter:
+    """Exports a large per-frame array straight from the compressed .npz member.
+
+    NpzFile decompresses an entire key in one shot on first access (`collection_set[key]`).
+    On real recordings the full-resolution color/depth keys are tens of GB once decompressed
+    (e.g. orbbec_depth_data: 18GB), which is what was crashing the container even after
+    ImageExporter's worker cap — that cap only bounds the write side, not this one-shot
+    decompression. This reads the same .npy payload sequentially in frame-sized chunks
+    instead, so peak memory is a handful of frames, not the whole key.
+    """
+
+    def __init__(self, max_workers: Optional[int] = None, png_compression: int = 1):
+        self.max_workers = max_workers or ImageExporter._DEFAULT_MAX_WORKERS
+        self.png_compression = png_compression
+
+    def export(self, zf: zipfile.ZipFile, member: str, shape: Tuple[int, ...],
+               dtype: np.dtype, output_path: Path, key: str) -> None:
+        num_frames = shape[0]
+        frame_shape = shape[1:]
+        frame_nbytes = dtype.itemsize * int(np.prod(frame_shape))
+        is_image_like = _is_image_like(key, shape)
+
+        f = _open_npy_data_stream(zf, member)
+        try:
+            if is_image_like:
+                self._stream_to_png(f, num_frames, frame_shape, dtype, frame_nbytes, output_path, key)
+            else:
+                self._stream_to_npy(f, num_frames, frame_shape, dtype, frame_nbytes, output_path, key)
+        finally:
+            f.close()
+
+    def _write_frame(self, img_path: Path, frame: np.ndarray, key: str) -> None:
+        if key in _RGB_COLOR_KEYS and frame.ndim == 3 and frame.shape[2] == 3:
+            frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        cv2.imwrite(str(img_path), frame, [cv2.IMWRITE_PNG_COMPRESSION, self.png_compression])
+
+    def _stream_to_png(self, f, num_frames: int, frame_shape: Tuple[int, ...], dtype: np.dtype,
+                        frame_nbytes: int, output_path: Path, key: str) -> None:
+        # Reading is sequential (single deflate stream) regardless of worker count; the pool
+        # only parallelizes PNG encode+write. Bound in-flight frames so a slow write side can't
+        # let the reader race ahead and buffer the whole recording in memory again.
+        max_inflight = self.max_workers * 2
+        pending: deque = deque()
+        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            for i in range(num_frames):
+                buf = f.read(frame_nbytes)
+                frame = np.frombuffer(buf, dtype=dtype).reshape(frame_shape)
+                pending.append(pool.submit(self._write_frame, output_path / f"{i:05d}.png", frame, key))
+                if len(pending) >= max_inflight:
+                    pending.popleft().result()
+            while pending:
+                pending.popleft().result()
+
+    def _stream_to_npy(self, f, num_frames: int, frame_shape: Tuple[int, ...], dtype: np.dtype,
+                        frame_nbytes: int, output_path: Path, key: str) -> None:
+        # A plain sequential file write, not np.lib.format.open_memmap: an mmap'd write maps
+        # pages into THIS process's address space, so touched pages count toward its RSS even
+        # though they're just reclaimable page cache — on an 18GB depth array that alone showed
+        # up as an 18GB "peak RSS" with no live array behind it. write() copies into the kernel's
+        # page cache without mapping it into our address space, so it isn't attributed here.
+        header = {
+            "shape": (num_frames,) + tuple(frame_shape),
+            "fortran_order": False,
+            "descr": npy_format.dtype_to_descr(dtype),
+        }
+        with open(output_path / f"{key}.npy", "wb") as out:
+            npy_format.write_array_header_1_0(out, header)
+            for _ in range(num_frames):
+                out.write(f.read(frame_nbytes))
 
 
 class NumericDataExporter(DataExporter):
@@ -453,21 +595,23 @@ class DataVerifier:
 class DataCollectionProcessor:
     """Main processor class using Template Method pattern."""
     
-    def __init__(self, collection_dir: str, file_name: str, display: bool = False):
+    def __init__(self, collection_dir: str, file_name: str, display: bool = False,
+                 export_workers: Optional[int] = None, png_compression: int = 1):
         self.collection_dir = Path(collection_dir)
         self.file_name = file_name
         self.collection_path = self.collection_dir / file_name
         self.output_base = self.collection_dir / f"{file_name.split('/')[-2]}/extracted_{file_name.split('.')[0].split('/')[-1]}"
         self.collection_set: Optional[Dict[str, Any]] = None
         self.display = display
-        
+
         # Initialize exporters (Strategy Pattern)
         self.exporters = {
-            'image': ImageExporter(),
+            'image': ImageExporter(max_workers=export_workers, png_compression=png_compression),
             'numeric': NumericDataExporter(),
             'text': TextDataExporter()
         }
-        
+        self.streaming_exporter = StreamingArrayExporter(max_workers=export_workers, png_compression=png_compression)
+
         self.displayer = ImageDisplayer()
     
     def process(self) -> None:
@@ -506,7 +650,15 @@ class DataCollectionProcessor:
         """Display images using the ImageDisplayer."""
         if not self.collection_set:
             return
-        
+
+        # Bail before touching any key: NpzFile.get() falls back to __getitem__, which fully
+        # decompresses that key. main() always runs with display=False, so unconditionally
+        # `.get()`-ing every image key here was fully materializing all of them (color +
+        # digit frames) at once before export_data() ever ran — tens of GB simultaneously
+        # resident on real recordings, independent of how export_data() itself is written.
+        if not self.display:
+            return
+
         # Get available image data (flexible - doesn't require all keys)
         rs1_images = self.collection_set.get('rsD405_color_images')
         rs2_images = self.collection_set.get('rsD435_color_images') 
@@ -514,21 +666,25 @@ class DataCollectionProcessor:
         digit_right_frames = self.collection_set.get('digit_right_frames')
         digit_left_frames = self.collection_set.get('digit_left_frames')
         grips = self.collection_set.get('gripper_widths')
-        
-        # Display whatever images are available
-        if self.display:
-            self.displayer.display_filtered_images(
-                rs1_images=rs1_images,
-                rs2_images=rs2_images,
-                orbbec_images=orbbec_images,
-                digit_right_frames=digit_right_frames,
-                digit_left_frames=digit_left_frames,
-                grips=grips
-            )
-    
+
+        self.displayer.display_filtered_images(
+            rs1_images=rs1_images,
+            rs2_images=rs2_images,
+            orbbec_images=orbbec_images,
+            digit_right_frames=digit_right_frames,
+            digit_left_frames=digit_left_frames,
+            grips=grips
+        )
+
     def _cleanup(self) -> None:
         """Clean up resources."""
         cv2.destroyAllWindows()
+
+    def close(self) -> None:
+        """Release the underlying NPZ file handle. Call after export_data(), not before."""
+        if self.collection_set is not None:
+            self.collection_set.close()
+            self.collection_set = None
     
     def export_data(self) -> None:
         """Export all data to disk using appropriate strategies."""
@@ -536,27 +692,37 @@ class DataCollectionProcessor:
             logger.warning("No data loaded. Run process() first.")
             return
 
-        for key, data in self.collection_set.items():
-            logger.debug(f"Exporting key: {key}")
-            key_dir = self.output_base / key
-            key_dir.mkdir(exist_ok=True)
-            
-            exporter = self._get_exporter_for_data(data, key)
-            exporter.export(data, key_dir, key)
+        with zipfile.ZipFile(self.collection_path) as zf:
+            for key in self.collection_set.files:
+                logger.debug(f"Exporting key: {key}")
+                key_dir = self.output_base / key
+                key_dir.mkdir(exist_ok=True)
+
+                member = f"{key}.npy"
+                shape, dtype = _peek_npy_header(zf, member)
+
+                # Object-dtype keys (pickled, e.g. per-frame masks) and low-rank ones (poses,
+                # timestamps, scalars) are small here and can't be frame-sliced by byte offset
+                # anyway (object dtype is one pickle blob) — load those the normal way. Anything
+                # else with a leading frame axis (ndim>=3) streams straight from the zip member.
+                if dtype != np.dtype("O") and len(shape) >= 3:
+                    logger.debug(f"  -> streaming export for {key}: shape={shape} dtype={dtype}")
+                    self.streaming_exporter.export(zf, member, shape, dtype, key_dir, key)
+                else:
+                    data = self.collection_set[key]
+                    exporter = self._get_exporter_for_data(data, key)
+                    exporter.export(data, key_dir, key)
     
     def _get_exporter_for_data(self, data: Any, key: str = "") -> DataExporter:
         """Determine appropriate exporter strategy based on data type and key name."""
         # First check if key name suggests data type
-        image_keywords = ['image', 'depth', 'color', 'rgb', 'camera', 'frame']
-        numeric_keywords = ['pose', 'position', 'joint', 'angle', 'gripper', 'width', 'scale', 'timestamp']
-        
         key_lower = key.lower()
-        
+
         # Key-based detection (more reliable)
-        if any(keyword in key_lower for keyword in image_keywords):
+        if any(keyword in key_lower for keyword in _IMAGE_KEY_KEYWORDS):
             logger.debug(f"  -> Detected as IMAGE data based on key: {key}")
             return self.exporters['image']
-        elif any(keyword in key_lower for keyword in numeric_keywords):
+        elif any(keyword in key_lower for keyword in _NUMERIC_KEY_KEYWORDS):
             logger.debug(f"  -> Detected as NUMERIC data based on key: {key}")
             return self.exporters['numeric']
 
@@ -604,10 +770,12 @@ def main():
         datefmt="%H:%M:%S",
     )
 
-    cfg = OmegaConf.load(Path(__file__).parent.parent / "config" / "data_extraction.yaml")
+    cfg = OmegaConf.load(Path(__file__).parent.parent / "cfg" / "data_extraction.yaml")
     cfg = OmegaConf.merge(cfg, OmegaConf.from_cli())
     collection_dir = cfg.collection_dir
     overwrite = OmegaConf.select(cfg, "overwrite", default=True)
+    export_workers = OmegaConf.select(cfg, "export_workers", default=None)
+    png_compression = OmegaConf.select(cfg, "png_compression", default=1)
 
     file_names = []
     for root, dirs, files in os.walk(collection_dir):
@@ -630,7 +798,10 @@ def main():
     errors: list[tuple[str, Exception]] = []
     for file_name in file_names:
         logger.info(f"--- Processing: {file_name} ---")
-        processor = DataCollectionProcessor(collection_dir, file_name, display=False)
+        processor = DataCollectionProcessor(
+            collection_dir, file_name, display=False,
+            export_workers=export_workers, png_compression=png_compression,
+        )
         try:
             processor.process()
             processor.export_data()
@@ -638,6 +809,8 @@ def main():
         except Exception as e:
             logger.error(f"Failed: {file_name}: {e}")
             errors.append((file_name, e))
+        finally:
+            processor.close()
 
     logger.info("=" * 60)
     if errors:
