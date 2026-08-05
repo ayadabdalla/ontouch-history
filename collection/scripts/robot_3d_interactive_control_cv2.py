@@ -4,6 +4,7 @@ import queue
 import signal
 import sys
 import threading
+from anyio import Path
 import cv2
 import numpy as np
 from omegaconf import OmegaConf
@@ -33,7 +34,7 @@ from perception.threed.rgbd_object_pose_estimator import RGBDObjectPoseEstimator
 from perception.threed.o3d_utils import ContinuousO3DViewer
 from core.pointcloud import make_o3d_intrinsics
 from perception.threed.o3d_utils import pick_reference_indices
-from perception.segmentation.sam2 import SAM2Segmentator
+
 # SAM3DPoseEstimator is conditionally imported when enable_sam3d is True
 
 # device libraries
@@ -75,14 +76,14 @@ class RobotInteractiveController:
 
         # Feature toggles
         self.pose_estimator = self.cfg.get("pose_estimator", "icp")
-        self.enable_3D_pose_tracker = self.pose_estimator == "icp"
-        self.enable_sam3d = self.pose_estimator == "sam3d"
-        self.enable_recording = self.cfg.enable_recording
-        self.enable_realsense = self.cfg.enable_realsense
-        self.enable_orbbec = self.cfg.enable_orbbec
-        self.enable_sam2 = self.cfg.enable_sam2
-        self.enable_force_controller = self.cfg.enable_force_controller
-        self.enable_reconstruction_viewer = self.cfg.enable_reconstruction_viewer
+        self.enable_3D_pose_tracker = self.cfg.get("enable_3D_pose_tracker", False)
+        self.enable_sam3d = self.cfg.get("enable_sam3d", False)
+        self.enable_recording = self.cfg.get("enable_recording", False)
+        self.enable_realsense = self.cfg.get("enable_realsense", False)
+        self.enable_orbbec = self.cfg.get("enable_orbbec", False)
+        self.enable_sam2 = self.cfg.get("enable_sam2", False)
+        self.enable_force_controller = self.cfg.get("enable_force_controller", False)
+        self.enable_reconstruction_viewer = self.cfg.get("enable_reconstruction_viewer", False)
 
         # Devices configurations
         self.robot_url = self.cfg.robot_url
@@ -282,6 +283,7 @@ class RobotInteractiveController:
             # Initialize digit sensors (local USB or remote RPC)
             sensor_host: Optional[str] = self.cfg.get("sensor_host", None)
             sensor_port: int = self.cfg.get("sensor_port", 9100)
+            # digit_intensity_rgb = (0, 15, 15)
             if sensor_host:
                 print(
                     f"Initializing digit sensors via RPC server at "
@@ -297,8 +299,10 @@ class RobotInteractiveController:
                             port=sensor_port,
                         )
                     else:
+                        # digit = DigitSensor(serial, name=f"digit_{side}", intensity_rgb=digit_intensity_rgb)
                         digit = DigitSensor(serial, name=f"digit_{side}")
                     digit.connect()
+                    # digit.set_intensity_rgb(*digit_intensity_rgb)
                     self.digit_sensors[side] = digit
                     print(f"Digit sensor {side} ({serial}) connected successfully")
 
@@ -319,6 +323,7 @@ class RobotInteractiveController:
 
             # Initialize sam2 models
             if self.enable_sam2:
+                from perception.segmentation.sam2 import SAM2Segmentator
                 cam_list = []
                 if self.enable_orbbec:
                     cam_list.append("orbbec")
