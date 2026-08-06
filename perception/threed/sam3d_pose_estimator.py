@@ -93,6 +93,19 @@ class _SAM3DModel:
         )
 
 
+# ── Camera-frame conventions ──────────────────────────────────────────────────
+
+# OpenCV camera frame (+x right, +y down, +z forward) ↔ PyTorch3D camera frame
+# (+x left, +y up, +z forward). A 180° rotation about the optical axis, and its own
+# inverse — so the same matrix converts in both directions.
+#
+# SAM3D applies this conversion internally only to pointmaps produced by its own depth
+# model (InferencePipelinePointMap.compute_pointmap); a pointmap handed in from outside
+# is assumed to already be in the PyTorch3D frame. Everything SAM3D returns — the pose
+# quaternion and translation — is in that frame too.
+_CV_P3D_FLIP = np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
+
+
 # ── SAM3DPoseEstimator ────────────────────────────────────────────────────────
 
 class SAM3DPoseEstimator(ObjectPoseInterface):
@@ -141,12 +154,18 @@ class SAM3DPoseEstimator(ObjectPoseInterface):
         cx, cy = self.intr.get_principal_point()
         H, W = depth.shape
 
-        z = depth.astype(np.float32) / float(depth_scale)
+        # check the depth scale whether it is greater or smaller than 1.0, and scale the depth accordingly
+        if depth_scale > 1.0:
+            depth = depth.astype(np.float32) / float(depth_scale)
+        else:
+            depth = depth.astype(np.float32) * float(depth_scale)
+        z = depth.astype(np.float32)
         z[~np.isfinite(z) | (z <= 0)] = 0.0
         z[z > depth_trunc] = 0.0
 
         u, v = np.meshgrid(np.arange(W), np.arange(H))
         pointmap = np.stack([(u - cx) * z / fx, (v - cy) * z / fy, z], axis=-1)
+        pointmap = pointmap @ _CV_P3D_FLIP.T   # OpenCV → PyTorch3D camera frame
         pointmap[~mask_bin] = np.nan
         pointmap[z == 0] = np.nan
 
@@ -166,8 +185,15 @@ class SAM3DPoseEstimator(ObjectPoseInterface):
         if "translation" in sam_out and "rotation" in sam_out:
             t = _to_numpy(sam_out["translation"]).reshape(-1)[:3]
             q = _to_numpy(sam_out["rotation"]).reshape(-1)[:4]
-            pose_matrix[:3, :3] = R.from_quat(q).as_matrix()
-            pose_matrix[:3, 3] = t
+            # SAM3D quaternions are PyTorch3D's scalar-first (w, x, y, z) — every producer
+            # of this field routes through pytorch3d.transforms.matrix_to_quaternion. scipy
+            # reads scalar-last (x, y, z, w), hence the roll.
+            rot = R.from_quat(np.roll(q, -1)).as_matrix()
+            # The pose maps the canonical object frame into the PyTorch3D camera frame;
+            # re-express it in the OpenCV camera frame the rest of the repo works in. The
+            # object frame is untouched, so the flip left-multiplies only.
+            pose_matrix[:3, :3] = _CV_P3D_FLIP @ rot
+            pose_matrix[:3, 3] = _CV_P3D_FLIP @ t
 
         _promoted = {"translation", "rotation", "mesh"}
         extras = {

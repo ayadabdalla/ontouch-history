@@ -51,6 +51,6 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         obj_file = sys.argv[1]
     else:
-        obj_file = "/mnt/disk_air_fast_2/ayad/ontouch/data/apple/apple_0/extracted_recording_1784886064/threed_object/rs_D435/mesh.ply"
+        obj_file = "/mnt/disk_air_fast_2/ayad/ontouch/data/apple/apple_2/extracted_recording_1784919599/threed_object/rs_D405/mesh.ply"
     
     measure_obj(obj_file)

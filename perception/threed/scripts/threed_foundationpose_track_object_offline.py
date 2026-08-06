@@ -218,7 +218,7 @@ def run_camera_pipeline(
     print(f"    depth_dir   : {depth_dir}")
     print(f"    depth_scale : {depth_scale}")
     print(f"    intrinsics  : {intrinsics}")
-    print(f"    cam2robot   : {'from metadata' if cam2robot is not None else 'None (camera frame only)'}")
+    print(f"    cam2robot   : resolved")
     print(f"    frames      : {len(frame_ids)} with depth+color "
           f"({len(mask_by_idx)} have masks)")
     if not frame_ids:
@@ -294,8 +294,7 @@ def run_camera_pipeline(
         iou_list.append(result.extras["mask_iou"])
         mode_list.append(result.extras["mode_used"])
         frame_idx_list.append(file_idx)
-        if cam2robot is not None:
-            T_robot_list.append(cam2robot @ result.pose_matrix)
+        T_robot_list.append(cam2robot @ result.pose_matrix)
 
         if debug_every and len(frame_idx_list) % debug_every == 1:
             save_debug_overlay(debug_dir, file_idx, rgb, result.pose_matrix,
@@ -317,9 +316,8 @@ def run_camera_pipeline(
         "pca_scale_matrix":  pca_scale * np.eye(3),
         "mesh_scale_scalar": 1.0,
     }
-    if cam2robot is not None:
-        save_dict["T_robot_from_cad"] = np.array(T_robot_list)
-        save_dict["cam2robot"]        = cam2robot
+    save_dict["T_robot_from_cad"] = np.array(T_robot_list)
+    save_dict["cam2robot"]        = cam2robot
     np.savez(str(out), **save_dict)
 
     fitness_arr = np.array(fitness_list)

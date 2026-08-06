@@ -140,16 +140,45 @@ def get_cameras(meta: dict, cfg) -> list:
     return list(cameras)
 
 
-def get_cam2robot(meta: dict, cam_name: str, cfg) -> np.ndarray | None:
-    """Return cam→robot 4×4 or None if unavailable."""
-    extrinsics = meta.get("camera_to_robot_extrinsics", {})
-    if cam_name in extrinsics:
-        T = np.array(extrinsics[cam_name])
-        assert T.shape == (4, 4), f"cam2robot for {cam_name} must be 4×4"
-        print(f"    cam2robot [{cam_name}] from metadata:\n{np.round(T, 6)}")
-        return T
+def _cfg_mapping(cfg, key: str) -> dict:
+    """Read an optional mapping from cfg as a plain dict, tolerating an absent key.
 
-    fallback = OmegaConf.to_container(cfg.get("cam2robot_fallback", {}), resolve=True)
+    cfg.get(key, {}) hands back the *plain* {} default when the key is missing, and
+    OmegaConf.to_container rejects anything that isn't an OmegaConf node — so the
+    obvious one-liner raises ValueError precisely when the key is optional. Resolve
+    only when there is a real node; an absent key or an explicit null yields {}.
+    """
+    node = cfg.get(key, None)
+    return OmegaConf.to_container(node, resolve=True) if node is not None else {}
+
+
+def get_cam2robot(meta: dict, cam_name: str, cfg) -> np.ndarray:
+    """Return cam→robot 4×4, or raise if none can be resolved.
+
+    Raises rather than returning None because the alternative is a batch run that
+    completes and writes camera-frame-only output behind a single warning line —
+    the poses look fine until something downstream expects the robot frame.
+    """
+    # 'camera_extrinsics' is the key the interactive collection script actually writes
+    # (robot_3d_interactive_control_cv2.py, metadata dump), and it holds cam→robot: the
+    # same script consumes it as `cam2robot` and applies it as R @ p_cam + t to reach the
+    # robot frame. 'camera_to_robot_extrinsics' is checked first for any writer using the
+    # explicit name. Reading only the latter silently yielded camera-frame-only output.
+    for key in ("camera_to_robot_extrinsics", "camera_extrinsics"):
+        extrinsics = meta.get(key) or {}
+        if cam_name in extrinsics:
+            T = np.array(extrinsics[cam_name])
+            assert T.shape == (4, 4), f"cam2robot for {cam_name} must be 4×4"
+            if np.allclose(T, np.eye(4)):
+                # The collector falls back to identity when a camera has no calibration,
+                # which would silently label camera-frame poses as robot-frame.
+                print(f"    [WARN] cam2robot [{cam_name}] in metadata['{key}'] is identity — "
+                      f"treating as uncalibrated")
+                break
+            print(f"    cam2robot [{cam_name}] from metadata['{key}']:\n{np.round(T, 6)}")
+            return T
+
+    fallback = _cfg_mapping(cfg, "cam2robot_fallback")
     path = fallback.get(cam_name)
     if path is not None:
         T = np.load(path)
@@ -157,8 +186,15 @@ def get_cam2robot(meta: dict, cam_name: str, cfg) -> np.ndarray | None:
         print(f"    [WARN] cam2robot [{cam_name}] from fallback file {path}:\n{np.round(T, 6)}")
         return T
 
-    print(f"    [WARN] No cam2robot found for '{cam_name}'; poses will be in camera frame only.")
-    return None
+    raise ValueError(
+        f"No cam→robot extrinsics for camera '{cam_name}'.\n"
+        f"  Checked metadata keys: 'camera_to_robot_extrinsics', 'camera_extrinsics' "
+        f"(present: {[k for k in ('camera_to_robot_extrinsics', 'camera_extrinsics') if meta.get(k)]}), "
+        f"and cfg.cam2robot_fallback['{cam_name}'].\n"
+        f"  Supply one by adding to the tracking config:\n"
+        f"      cam2robot_fallback:\n"
+        f"        {cam_name}: /path/to/cam2robot_4x4.npy"
+    )
 
 
 def get_depth_scale(meta: dict, cam_name: str, cfg) -> float:
@@ -166,7 +202,7 @@ def get_depth_scale(meta: dict, cam_name: str, cfg) -> float:
 
     Priority: depth_scale_override > metadata > depth_scale_fallback.
     """
-    override = OmegaConf.to_container(cfg.get("depth_scale_override", {}), resolve=True)
+    override = _cfg_mapping(cfg, "depth_scale_override")
     if cam_name in override and override[cam_name] is not None:
         return float(override[cam_name])
 
@@ -174,7 +210,7 @@ def get_depth_scale(meta: dict, cam_name: str, cfg) -> float:
     if cam_name in depth_scales:
         return float(depth_scales[cam_name])
 
-    fallback = OmegaConf.to_container(cfg.get("depth_scale_fallback", {}), resolve=True)
+    fallback = _cfg_mapping(cfg, "depth_scale_fallback")
     if cam_name in fallback and fallback[cam_name] is not None:
         return float(fallback[cam_name])
 

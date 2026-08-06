@@ -23,7 +23,7 @@ from perception.threed.sam3d_utils import (
 )
 
 _DEFAULT_CFG = os.path.join(
-    os.path.dirname(__file__), "..", "cfg", "create_threed_object_mesh.yaml"
+    os.path.dirname(__file__), "..", "..", "cfg", "create_threed_object_mesh.yaml"
 )
 cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
 

@@ -383,7 +383,7 @@ def run_camera_pipeline(
     print(f"    depth_dir   : {depth_dir}")
     print(f"    color_dir   : {color_dir if color_dir else 'N/A'}")
     print(f"    depth_scale : {depth_scale}")
-    print(f"    cam2robot   : {'from metadata' if cam2robot is not None else 'None (camera frame only)'}")
+    print(f"    cam2robot   : resolved")
     print(f"    intrinsics  : {intrinsics}")
 
     if not depth_dir.is_dir():
@@ -555,8 +555,7 @@ def run_camera_pipeline(
         rmse_list.append(rmse)
         frame_idx_list.append(file_idx)
 
-        if cam2robot is not None:
-            T_robot_list.append(cam2robot @ T_cam)
+        T_robot_list.append(cam2robot @ T_cam)
 
         viz_every = cfg.get("visualize_every_n", 0)
         viz_start = cfg.get("visualize_start_frame", 0)
@@ -585,9 +584,8 @@ def run_camera_pipeline(
         "pca_scale_matrix":           scale_matrix if scale_matrix is not None else np.eye(3),
         "mesh_scale_scalar":          float(mesh_scale),
     }
-    if cam2robot is not None:
-        save_dict["T_robot_from_cad"] = np.array(T_robot_list)
-        save_dict["cam2robot"]        = cam2robot
+    save_dict["T_robot_from_cad"] = np.array(T_robot_list)
+    save_dict["cam2robot"]        = cam2robot
 
     np.savez(str(out), **save_dict)
 

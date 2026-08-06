@@ -8,7 +8,14 @@ ARG USER_GID=$USER_UID
 ARG DEBIAN_FRONTEND=noninteractive
 ENV TZ=Etc/UTC
 
-ARG TORCH_CUDA_ARCH_LIST="8.9"
+# Every CUDA extension built in this image (and every one JIT-built at runtime, e.g.
+# gsplat) is compiled ONLY for the archs listed here — no PTX fallback is emitted, so a
+# GPU whose arch is missing gets "no kernel image is available for execution on the
+# device". Some libraries don't check launch errors and read uninitialized memory
+# instead, which surfaces as nonsense (gsplat's packed projection allocating a tensor
+# with a garbage negative dimension). Keep this a superset of every GPU the image runs
+# on: 8.6 = RTX A6000/A40/3090, 8.9 = Ada (L40S/4090).
+ARG TORCH_CUDA_ARCH_LIST="8.6;8.9"
 ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
 
 # nvidia-container-toolkit default capabilities are "compute,utility" (CUDA only) — no
@@ -131,7 +138,21 @@ ENV XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
 # sam3d_objects: clone from GitHub and install editable with --no-deps (deps managed above).
 # No --no-build-isolation: hatchling build backend is fetched into a temporary isolated env by pip.
 # LIDRA_SKIP_INIT and CUDA_HOME are set programmatically in sam3d_pose_estimator.py.
+# Pinned to a SHA (like kaolin/MoGe/utils3d below) so the sed patch and its rationale stay
+# valid — an unpinned clone would silently swap the vendored code out from under them.
+#
+# Patched: pipeline/utils/pointmap.py unpacks moge's recover_focal_shift as (shift, focal),
+# working around a flipped-output bug that lives in moge's *numpy* solve_optimal_focal_shift —
+# but it calls the *torch* wrapper, which already compensates and returns (focal, shift). The
+# result is the depth shift being used as the focal length (negative, ~13x too small), which
+# silently destroys layout post-optimization. Only reachable when a pointmap is passed in from
+# outside (our RGBD path); upstream's built-in depth model supplies intrinsics directly.
 RUN --mount=type=ssh,uid=$USER_UID git clone git@github.com:facebookresearch/sam-3d-objects.git /opt/ontouch/src/sam-3d-objects \
+    && git -C /opt/ontouch/src/sam-3d-objects checkout f91db411c50efee93d8db7aeb323885650f6f722 \
+    && sed -i 's/^\( *\)shift, focal = recover_focal_shift(points, mask_binary)$/\1focal, shift = recover_focal_shift(points, mask_binary)/' \
+       /opt/ontouch/src/sam-3d-objects/sam3d_objects/pipeline/utils/pointmap.py \
+    && grep -q 'focal, shift = recover_focal_shift' \
+       /opt/ontouch/src/sam-3d-objects/sam3d_objects/pipeline/utils/pointmap.py \
     && pip install --no-deps -e /opt/ontouch/src/sam-3d-objects
 
 # Additional deps not pulled in by --no-deps but required at runtime.
@@ -162,17 +183,29 @@ RUN pip install spconv-cu126 \
 RUN pip install "transformers==4.57.6"
 
 # FoundationPose (6D pose estimation/tracking, model-based path only).
-# - nvdiffrast: rasterizer (CUDA kernels JIT-compile at first use).
+# - nvdiffrast: rasterizer. Pinned to v0.4.0. Its CUDA kernels are compiled HERE, at
+#   image build time — not JIT'd at first use — so it bakes in whatever
+#   TORCH_CUDA_ARCH_LIST is set above and a wrong value cannot be fixed by rebuilding
+#   a cache. It reports the mismatch as `RuntimeError: Cuda error: 209[...]` from
+#   dr.RasterizeCudaContext(); 209 is cudaErrorNoKernelImageForDevice.
 # - Repo installed via a .pth file (flat top-level modules: estimater, Utils);
 #   only the mycpp pybind extension needs building (pure C++: eigen + boost +
 #   pybind11, no CUDA). bundlesdf/mycuda is NOT built — model-free NeRF only.
-# - Network weights are NOT baked in. Download once to the mounted data drive
-#   and symlink (perception/threed/foundationpose_pose_estimator.py expects
-#   <repo>/weights/):
+# - Network weights are NOT baked in (~3 GB, and FoundationPose hardcodes
+#   <repo>/weights/<run_name>/ — predict_score.py and predict_pose_refine.py, no
+#   config override). They are bind-mounted at /opt/foundationpose_weights by
+#   .devcontainer/devcontainer.json; the symlink below is created at BUILD time and
+#   dangles harmlessly until that mount appears. Creating it here rather than by hand
+#   matters: a hand-made symlink lives in the container's writable layer and silently
+#   disappears on any container recreation, surfacing much later as
+#   FileNotFoundError on weights/2024-01-11-20-02-45/config.yml.
+#   A complete weights set is two directories, each with config.yml + model_best.pth:
+#     2024-01-11-20-02-45  (scorer)      2023-10-28-18-33-37  (refiner)
+#   To fetch them the first time:
 #     gdown --folder https://drive.google.com/drive/folders/1DFezOAD0oD1BblsXVxqDsl8fj0qzB82i \
-#       -O /d2t_data/models/foundationpose/weights
-#     ln -s /d2t_data/models/foundationpose/weights /opt/ontouch/src/FoundationPose/weights
-RUN pip install --no-build-isolation "git+https://github.com/NVlabs/nvdiffrast.git" \
+#       -O <host-path-backing-/opt/foundationpose_weights>
+RUN pip install --no-build-isolation \
+      "git+https://github.com/NVlabs/nvdiffrast.git@253ac4fcea7de5f396371124af597e6cc957bfae" \
     && pip install --no-deps ruamel.yaml ruamel.yaml.clib transformations warp-lang \
        pyOpenGL-accelerate scikit-image gdown beautifulsoup4 filelock
 RUN git clone https://github.com/NVlabs/FoundationPose.git /opt/ontouch/src/FoundationPose \
@@ -183,7 +216,8 @@ RUN git clone https://github.com/NVlabs/FoundationPose.git /opt/ontouch/src/Foun
          -Dpybind11_DIR="$(python -c 'import pybind11; print(pybind11.get_cmake_dir())')" \
          -DPYTHON_EXECUTABLE=/opt/ontouch/bin/python \
     && cmake --build . -j"$(nproc)" \
-    && echo /opt/ontouch/src/FoundationPose > "$(python -c 'import site; print(site.getsitepackages()[0])')/foundationpose.pth"
+    && echo /opt/ontouch/src/FoundationPose > "$(python -c 'import site; print(site.getsitepackages()[0])')/foundationpose.pth" \
+    && ln -s /opt/foundationpose_weights /opt/ontouch/src/FoundationPose/weights
 
 # ── Copy source last so pip layers above stay cached on code-only changes ─────
 COPY --chown=$USERNAME:$USERNAME . /ontouch

@@ -13,7 +13,7 @@ Config is loaded from `../cfg/icp_track_recordings.yaml`.
 Collected recordings with RGB-D frames and segmentation masks. Per-recording metadata (`metadata/metadata.npy`) is read automatically to obtain:
 
 - `cameras_used` — which cameras to run (unless overridden in cfg)
-- `camera_to_robot_extrinsics` — dict keyed by camera name → cam→robot 4×4
+- `camera_extrinsics` (or `camera_to_robot_extrinsics`, checked first) — dict keyed by camera name → cam→robot 4×4. The interactive collection script writes the former; an identity matrix there means the camera was uncalibrated and is treated as missing. If none can be resolved (metadata, then `cfg.cam2robot_fallback`), the run **fails** rather than silently writing camera-frame-only poses.
 - `depth_scale` — dict keyed by camera name → depth multiplier (raw_uint16 × scale = metres)
 
 **Mesh (required)** — a CAD/mesh file (`.obj`, `.ply`, etc.) must exist at the path resolved by `cfg.mesh.subdir` + `cfg.mesh.filename` inside each recording directory. The script skips any recording where the mesh is missing.
