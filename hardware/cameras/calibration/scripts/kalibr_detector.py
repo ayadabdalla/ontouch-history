@@ -534,7 +534,7 @@ class KalibrCalibrationSystem:
         
         if self.args.show:
             cv2.imshow("Detection Result", result)
-            cv2.waitKey(0)
+            cv2.waitKey(1)
             cv2.destroyAllWindows()
     
     def _handle_successful_pose_estimation(self, image, rvec, tvec, transformation_matrix, frame_index,robot):

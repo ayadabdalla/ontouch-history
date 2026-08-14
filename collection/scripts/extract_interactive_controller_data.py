@@ -1,6 +1,8 @@
 import logging
 import os
+import struct
 import zipfile
+import zlib
 from collections import deque
 import numpy as np
 import numpy.lib.format as npy_format
@@ -13,6 +15,136 @@ import glob
 from omegaconf import OmegaConf
 
 logger = logging.getLogger(__name__)
+
+# Local file header (ZIP spec 4.3.7): signature + 26 bytes of fixed fields, then a
+# variable-length filename and extra field. Deliberately excludes the central
+# directory record format — recovery below never reads that, since a missing/
+# truncated central directory is exactly the failure being recovered from.
+_LOCAL_FILE_HEADER_SIG = b"PK\x03\x04"
+_LOCAL_FILE_HEADER_STRUCT = "<HHHHHIIIHH"  # ver,flags,method,time,date,crc,csize,usize,nlen,elen
+_LOCAL_FILE_HEADER_FIELDS_SIZE = struct.calcsize(_LOCAL_FILE_HEADER_STRUCT)
+_ZIP64_EXTRA_TAG = 1
+_ZIP64_SENTINEL = 0xFFFFFFFF
+
+
+def _resolve_zip64_sizes(extra: bytes, csize: int, usize: int) -> Tuple[int, int]:
+    """numpy's zip writer opts into force_zip64 for .npy members, so csize/usize in
+    the fixed local header are often just the 0xFFFFFFFF sentinel with the real
+    64-bit sizes stashed in a Zip64 extra-field record instead. Only the sentinel'd
+    fields are present there, in (uncompressed, compressed) order — resolve them so
+    the rest of recovery works of the true size, not the sentinel.
+    """
+    if csize != _ZIP64_SENTINEL and usize != _ZIP64_SENTINEL:
+        return csize, usize
+    pos = 0
+    while pos + 4 <= len(extra):
+        tag, size = struct.unpack_from("<HH", extra, pos)
+        block = extra[pos + 4: pos + 4 + size]
+        if tag == _ZIP64_EXTRA_TAG:
+            bpos = 0
+            if usize == _ZIP64_SENTINEL and bpos + 8 <= len(block):
+                usize = struct.unpack_from("<Q", block, bpos)[0]
+                bpos += 8
+            if csize == _ZIP64_SENTINEL and bpos + 8 <= len(block):
+                csize = struct.unpack_from("<Q", block, bpos)[0]
+            break
+        pos += 4 + size
+    return csize, usize
+
+
+def _recover_corrupted_zip(path: Path) -> Path:
+    """Rebuild a valid zip from whatever members survive a corrupted/truncated one.
+
+    zipfile.ZipFile() refuses to open at all when the central directory (a footer at
+    EOF) is missing or points past EOF — the standard failure mode for a recording
+    process that got killed mid-write. Every member's *local* header, written right
+    before its data, is independently self-describing: numpy's zip writer always
+    seeks back and patches in the true compressed/uncompressed size once it knows
+    them, rather than deferring to a trailing data descriptor. So everything up to
+    the point of interruption can be read directly off local headers — only the
+    member that was mid-write when the process died, plus anything queued after it,
+    is actually gone.
+
+    Writes a sibling `<name>.recovered.npz` containing the recovered members (a real
+    zip, with a proper central directory rebuilt by the zipfile module) and returns
+    its path. Raises zipfile.BadZipFile if nothing was recoverable.
+    """
+    raw = path.read_bytes()
+    n = len(raw)
+    recovered: Dict[str, bytes] = {}
+    offset = 0
+
+    while True:
+        idx = raw.find(_LOCAL_FILE_HEADER_SIG, offset)
+        if idx == -1:
+            break
+
+        fields_start = idx + len(_LOCAL_FILE_HEADER_SIG)
+        fields_end = fields_start + _LOCAL_FILE_HEADER_FIELDS_SIZE
+        if fields_end > n:
+            logger.warning(f"{path.name}: truncated local file header at offset {idx}; stopping recovery.")
+            break
+
+        (_version, flags, method, _time, _date, crc, csize, usize,
+         name_len, extra_len) = struct.unpack(_LOCAL_FILE_HEADER_STRUCT, raw[fields_start:fields_end])
+
+        name_start = fields_end
+        extra_start = name_start + name_len
+        data_start = extra_start + extra_len
+        if data_start > n:
+            logger.warning(f"{path.name}: truncated header fields near offset {idx}; stopping recovery.")
+            break
+        name = raw[name_start:name_start + name_len].decode("utf-8", errors="replace")
+        csize, usize = _resolve_zip64_sizes(raw[extra_start:data_start], csize, usize)
+
+        if flags & 0x08:
+            # Size deferred to a data descriptor after the data — not how numpy writes
+            # .npz (it always knows the size upfront), and unrecoverable here without
+            # scanning for the next signature, which risks false positives inside
+            # arbitrary binary frame data. Skip past the header and keep scanning.
+            logger.warning(f"{path.name}: member {name!r} uses a streamed data descriptor; skipping.")
+            offset = data_start
+            continue
+
+        data_end = data_start + csize
+        if data_end > n:
+            logger.warning(
+                f"{path.name}: member {name!r} truncated (needs {csize} bytes, "
+                f"{n - data_start} available) — likely the member being written when the "
+                f"process died. Stopping recovery here; anything after it is lost too."
+            )
+            break
+
+        raw_member = raw[data_start:data_end]
+        try:
+            payload = zlib.decompressobj(-15).decompress(raw_member) if method == 8 else raw_member
+        except zlib.error as e:
+            logger.warning(f"{path.name}: member {name!r} failed to decompress ({e}); skipping.")
+            offset = data_end
+            continue
+
+        if len(payload) != usize or zlib.crc32(payload) != crc:
+            logger.warning(f"{path.name}: member {name!r} failed CRC/size check; skipping.")
+            offset = data_end
+            continue
+
+        recovered[name] = payload
+        offset = data_end
+
+    if not recovered:
+        raise zipfile.BadZipFile(f"{path}: no recoverable members found")
+
+    recovered_path = path.with_suffix(".recovered" + path.suffix)
+    with zipfile.ZipFile(recovered_path, "w") as zf:
+        for name, payload in recovered.items():
+            zf.writestr(name, payload)
+
+    recovered_keys = sorted(name.removesuffix(".npy") for name in recovered)
+    logger.warning(
+        f"{path.name}: zip was corrupted/truncated. Recovered {len(recovered)} member(s) "
+        f"{recovered_keys} into {recovered_path.name}."
+    )
+    return recovered_path
 
 
 def _peek_npy_header(zf: zipfile.ZipFile, member: str) -> Tuple[Tuple[int, ...], np.dtype]:
@@ -96,6 +228,13 @@ class ImageExporter(DataExporter):
     def _write_frame(self, img_path: Path, img: np.ndarray, key: str) -> None:
         # Conversion happens here, inside the worker, so only `max_workers` frames
         # are converted-and-resident at once instead of the whole recording at once.
+        if img.dtype == object:
+            # save_recordings() saves these keys as dtype=object unconditionally (to
+            # tolerate the odd None frame mixed in), so even a fully-captured recording
+            # arrives here boxed per-pixel instead of a real uint8 array. cv2.imwrite
+            # rejects object dtype outright ("Bad argument" / "data type = object is
+            # not supported") — recast to the real dtype before writing.
+            img = img.astype(np.uint8)
         img = self._to_bgr(img, key)
         cv2.imwrite(str(img_path), img, [cv2.IMWRITE_PNG_COMPRESSION, self.png_compression])
 
@@ -629,7 +768,17 @@ class DataCollectionProcessor:
         logger.info(f"Collection path: {self.collection_path}")
     
     def _load_data(self) -> None:
-        self.collection_set = np.load(str(self.collection_path), allow_pickle=True)
+        try:
+            self.collection_set = np.load(str(self.collection_path), allow_pickle=True)
+        except (zipfile.BadZipFile, EOFError) as e:
+            logger.warning(
+                f"{self.collection_path.name}: failed to open as a valid zip ({e}); "
+                f"attempting best-effort recovery of intact members."
+            )
+            # Repoint at the recovered file for the rest of the pipeline (export_data
+            # opens self.collection_path directly too), so both stay consistent.
+            self.collection_path = _recover_corrupted_zip(self.collection_path)
+            self.collection_set = np.load(str(self.collection_path), allow_pickle=True)
     
     def _create_output_directory(self) -> None:
         """Create output directory structure."""
@@ -780,7 +929,8 @@ def main():
     file_names = []
     for root, dirs, files in os.walk(collection_dir):
         for f in files:
-            if f.endswith('.npz') and f != 'contact_depth_patches_index.npz':  # contact_depth_patches_index.npz lives in contact_depth_patches/ — not a recording NPZ
+            if (f.endswith('.npz') and f != 'contact_depth_patches_index.npz'  # contact_depth_patches_index.npz lives in contact_depth_patches/ — not a recording NPZ
+                    and not f.endswith('.recovered.npz')):  # output of _recover_corrupted_zip, not a fresh recording
                 extracted_folder_name = f"extracted_{f.split('.')[0]}"
                 extracted_folder_path = os.path.join(root, extracted_folder_name)
                 if overwrite or not os.path.isdir(extracted_folder_path):

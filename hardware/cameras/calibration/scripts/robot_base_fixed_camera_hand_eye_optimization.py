@@ -14,6 +14,7 @@ calibration_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 print(f"Calibration directory: {calibration_dir}")
 cfg = OmegaConf.load(f"{calibration_dir}/cfg/camera_extrinsics_optimizer.yaml")
 camera_name = cfg.camera_name
+os.makedirs(f"{calibration_dir}/data/{camera_name}", exist_ok=True)
 
 Ts_marker_board_in_camera = []
 Ts_tcp_in_robot = []

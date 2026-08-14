@@ -1,4 +1,7 @@
 import os
+
+os.environ.pop("WAYLAND_DISPLAY", None)
+
 import cv2
 import numpy as np
 from omegaconf import OmegaConf
@@ -20,12 +23,12 @@ repository_directory = os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
 # depth = np.load("/home/ayad/ontouch/test_overlay/extracted_RawDepth_275931472ms_e00000_00000.raw.npy",allow_pickle=False)
 
-T =np.load(f"{repository_directory}/data/realsense_D435/robotbase_camera_transform_realsense_D435_fr4.npy", allow_pickle=True) #TODO:: get from config file
+T =np.load(f"{repository_directory}/data/rs_D405/robotbase_camera_transform_rs_D405_fr4.npy", allow_pickle=True)
 rs_camera = RealSenseCamera()
 # build config from yaml file
-config_path = f"{repository_directory}/cfg/kalibr.yaml"
+config_path = f"{repository_directory}/scripts/conf/kalibr.yaml"
 cfg = OmegaConf.load(config_path)
-rs_camera.initialize_stream("244222071045",cfg=cfg)
+rs_camera.initialize_stream(cfg.serial,cfg=cfg)
 rgb, depth, scale = rs_camera.get_aligned_rgbd()
 intrinsics = rs_camera.get_intrinsics()
 print("Intrinsics:", intrinsics)
@@ -55,8 +58,8 @@ rgbd_image = o3d.geometry.RGBDImage.create_from_color_and_depth(
 pcd = o3d.geometry.PointCloud.create_from_rgbd_image(
     rgbd_image,
     o3d.camera.PinholeCameraIntrinsic(
-        width=1280,
-        height=720,
+        width=cfg.width,
+        height=cfg.height,
         fx=fx,
         fy=fy,
         cx=cx,

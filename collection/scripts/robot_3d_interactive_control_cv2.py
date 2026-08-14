@@ -85,6 +85,11 @@ class RobotInteractiveController:
         self.enable_force_controller = self.cfg.get("enable_force_controller", False)
         self.enable_reconstruction_viewer = self.cfg.get("enable_reconstruction_viewer", False)
 
+        # Set once the first Ctrl+C starts cleanup — a second Ctrl+C while
+        # save_recordings() is mid-write must not call sys.exit() again, or
+        # it truncates the .npz file that's currently being written.
+        self._shutting_down = False
+
         # Devices configurations
         self.robot_url = self.cfg.robot_url
         self.digit_serials: Dict[str, str] = dict(self.cfg.DIGIT_SERIALS)
@@ -112,7 +117,9 @@ class RobotInteractiveController:
         self.force_controller = None
         self.force_mode = False
         self.force_windows_cleared = False
-        self._force_stop_requested = False
+        # Set to interrupt SparshForceController.run() on its background
+        # thread; must be cleared before the next 'f' press starts a new run.
+        self._force_stop_event = threading.Event()
         self.force_start_frame_idx = None
         ## 3D pose tracker
         self.gt_mesh_path = self.cfg.gt_mesh_path
@@ -402,6 +409,11 @@ class RobotInteractiveController:
                     list(self.digit_sensors.values()),
                     self.cfg.force_controller_parameters,
                     run_model=False,
+                    stop_event=self._force_stop_event,
+                    # run() executes on self._force_thread — a blocking
+                    # input() prompt there never reaches the user and hangs
+                    # the thread forever, so auto-return on stabilization.
+                    interactive=False,
                 )
 
             self.cotracker = CoTrackerSession(
@@ -482,15 +494,23 @@ class RobotInteractiveController:
         """
         Main execution loop.
         """
-        if not self.initialize(sparsh_cfg):
-            print("Failed to initialize system")
-            return
-
-        self.running = True
-        print("Starting main loop...")
-        self._print_instructions()
-
+        # initialize() and the main loop both live inside this try/finally —
+        # initialize() alone can connect the robot/cameras/digit sensors and
+        # spawn the Sparsh worker process (e.g. via the force controller's
+        # background-template pass) before failing on some later, unrelated
+        # step, or being interrupted by Ctrl+C before the loop ever starts.
+        # Without cleanup() covering that window too, those resources (the
+        # worker process and its semaphores in particular) leak even though
+        # force mode was never entered.
         try:
+            if not self.initialize(sparsh_cfg):
+                print("Failed to initialize system")
+                return
+
+            self.running = True
+            print("Starting main loop...")
+            self._print_instructions()
+
             while self.running:
                 # FORCE MODE: block normal loop while force is running
                 if self.force_mode:
@@ -534,6 +554,15 @@ class RobotInteractiveController:
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord('s'):     # <-- Stop force controller hotkey
                         print("Stopping force controller and returning to main UI...")
+                        self._force_stop_event.set()
+                        if self._force_thread is not None:
+                            self._force_thread.join(timeout=5.0)
+                            if self._force_thread.is_alive():
+                                print("Warning: force controller thread did not stop within timeout")
+                            else:
+                                self._force_thread = None
+                        self._force_stop_event.clear()
+
                         self.force_mode = False
                         self.force_windows_cleared = False
 
@@ -547,6 +576,10 @@ class RobotInteractiveController:
                     if not self._force_queue.empty():
                         _ = self._force_queue.get()
                         print("*** Force controller finished ***")
+
+                        if self._force_thread is not None:
+                            self._force_thread.join(timeout=2.0)
+                            self._force_thread = None
 
                         self.force_mode = False
                         self.force_windows_cleared = False
@@ -1639,7 +1672,8 @@ class RobotInteractiveController:
             # sensible bounds (edit to taste)
             POS_MIN, POS_MAX = 0.001, 0.200     # meters per keypress
             ROT_MIN, ROT_MAX = 0.010, 0.500     # radians per keypress
-            GRIP_MIN, GRIP_MAX = 0.005, 0.500   # normalized units per keypress
+            GRIP_MIN, GRIP_MAX = 0.001, 0.500   # normalized units per keypress
+            GRIP_STEP_CHANGE = 0.001
 
             # Position step: [ / ]
             if key == ord('['):
@@ -1663,11 +1697,11 @@ class RobotInteractiveController:
 
             # Gripper step: , / .
             elif key == ord(','):
-                self.cfg.GRIPPER_INCREMENT = max(GRIP_MIN, self.cfg.GRIPPER_INCREMENT - 0.010)
+                self.cfg.GRIPPER_INCREMENT = max(GRIP_MIN, self.cfg.GRIPPER_INCREMENT - GRIP_STEP_CHANGE)
                 print(f"Gripper step: {self.cfg.GRIPPER_INCREMENT:.3f}")
                 return True
             elif key == ord('.'):
-                self.cfg.GRIPPER_INCREMENT = min(GRIP_MAX, self.cfg.GRIPPER_INCREMENT + 0.010)
+                self.cfg.GRIPPER_INCREMENT = min(GRIP_MAX, self.cfg.GRIPPER_INCREMENT + GRIP_STEP_CHANGE)
                 print(f"Gripper step: {self.cfg.GRIPPER_INCREMENT:.3f}")
                 return True
 
@@ -1726,11 +1760,16 @@ class RobotInteractiveController:
                 print(self.robot.call("gripper_close"))
                 return True
             # adjust gripper with force control
-            elif key == ord("f"):  # Increase gripper force
+            elif key == ord("f"):  # start the force controller in a background thread
+                if self._force_thread is not None and self._force_thread.is_alive():
+                    print("Force controller already running; ignoring 'f'.")
+                    return True
+
                 self.force_start_frame_idx = self.current_frame_idx
 
                 # Enter force mode → main loop stops processing/recording
                 self.force_mode = True
+                self._force_stop_event.clear()
 
                 # Start force model in a background thread
                 self._force_thread = threading.Thread(
@@ -1941,8 +1980,26 @@ class RobotInteractiveController:
                 if key in to_save:
                     to_save[key] = np.array(to_save[key], dtype=object)
 
-            # Save recordings
-            np.savez_compressed(filename, **to_save)
+            # Save recordings. np.savez_compressed writes straight to its
+            # target path with no temp-file/atomic-rename step of its own, so
+            # any interruption mid-write (a second Ctrl+C, OOM kill, crash)
+            # leaves a truncated, corrupt .npz. Write to a temp file in the
+            # same directory (same filesystem, so the rename below is atomic)
+            # and only rename it into place once the write has fully landed.
+            # (Must still end in ".npz" — np.savez_compressed appends that
+            # suffix itself when it's missing, e.g. "x.npz.tmp" would silently
+            # become "x.npz.tmp.npz" and break the os.replace below.)
+            assert filename.endswith(".npz")
+            tmp_filename = filename[: -len(".npz")] + ".tmp.npz"
+            try:
+                np.savez_compressed(tmp_filename, **to_save)
+                os.replace(tmp_filename, filename)
+            except BaseException:
+                try:
+                    os.remove(tmp_filename)
+                except OSError:
+                    pass
+                raise
             print(f"Recordings saved to {filename}")
             try:
                 if "force_logs" in self.recordings:
@@ -1966,6 +2023,15 @@ class RobotInteractiveController:
 
     def _signal_handler(self, sig, frame):
         """Handle Ctrl+C signal."""
+        if self._shutting_down:
+            # Already unwinding via the first Ctrl+C's SystemExit, possibly
+            # inside save_recordings()'s np.savez_compressed() call, which
+            # writes straight to the destination file with no temp+rename —
+            # exiting again here would truncate it mid-write. Let the first
+            # shutdown finish instead of racing a second one.
+            print("\nAlready shutting down — please wait for cleanup to finish...")
+            return
+        self._shutting_down = True
         print("\nCtrl+C detected! Shutting down...")
         self.running = False
         # self.cleanup()
@@ -1974,6 +2040,22 @@ class RobotInteractiveController:
     def cleanup(self):
         """Clean up resources."""
         print("Performing cleanup...")
+
+        # Stop the force controller thread (and its Sparsh worker process)
+        # before anything else — it reads from self.digit_sensors on every
+        # step, so disconnecting sensors first makes it spin on exceptions
+        # forever instead of exiting.
+        self._force_stop_event.set()
+        if self._force_thread is not None:
+            self._force_thread.join(timeout=5.0)
+            if self._force_thread.is_alive():
+                print("Warning: force controller thread did not stop within timeout")
+            self._force_thread = None
+        if self.force_controller is not None:
+            try:
+                self.force_controller.close()
+            except Exception as e:
+                print(f"Error closing force controller: {e}")
 
         # Enable guiding mode for safety
         if self.robot:
@@ -1999,17 +2081,16 @@ class RobotInteractiveController:
         except Exception:
             pass
 
+        # Save recordings if enabled
+        if self.enable_recording:
+            self.save_recordings()
+
         # Disconnect digit sensors
         for digit in self.digit_sensors.values():
             try:
                 digit.disconnect()
             except Exception:
                 pass
-
-        # Save recordings if enabled
-        if self.enable_recording:
-            self.save_recordings()
-            
         print("Cleanup complete")
 
 

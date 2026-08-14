@@ -1,4 +1,5 @@
 import io
+import threading
 import time
 from collections import deque
 from typing import Dict, List, Optional, Union
@@ -42,6 +43,8 @@ class SparshForceController:
         sensor_weights: Optional[List[float]] = None,
         contact_threshold: Optional[float] = None,
         visualize: bool = True,
+        stop_event: Optional[threading.Event] = None,
+        interactive: bool = True,
     ):
         """
         Args:
@@ -64,6 +67,14 @@ class SparshForceController:
                 None of this feeds the PD control loop, which always uses the
                 raw (unmasked) model output — set False to skip it entirely
                 when running the controller standalone/headless.
+            stop_event: Optional threading.Event checked at the top of every
+                run() iteration — set it from another thread to make run()
+                return promptly instead of looping until stabilization.
+            interactive: Whether run() blocks on input() to confirm exit once
+                stabilized. Must be False when run() executes on a background
+                thread (e.g. a GUI app) — a stdin prompt there never surfaces
+                to the user and hangs the thread forever; the loop just
+                returns immediately on stabilization instead.
         """
         self._model = force_model
         self._sensors = sensors
@@ -73,6 +84,8 @@ class SparshForceController:
         n = len(sensors)
         self._weights = sensor_weights or [1.0] * n
         self._visualize = visualize
+        self._stop_event = stop_event
+        self._interactive = interactive
 
         # Magic number: eyeballed no-contact noise floor, not derived/calibrated.
         self._contact_threshold = contact_threshold if contact_threshold is not None else 0.017
@@ -133,6 +146,10 @@ class SparshForceController:
                 time.sleep(0.1)
 
         while True:
+            if self._stop_event is not None and self._stop_event.is_set():
+                print("Force controller stop requested; exiting control loop.")
+                return tactile_images
+
             if max_steps is not None and step >= max_steps:
                 return tactile_images
 
@@ -156,50 +173,59 @@ class SparshForceController:
             sensor_normals: list = []
             sensor_shears: list = []
 
-            for i, inputs in enumerate(all_inputs):
-                x_bg = inputs["image_bg"].unsqueeze(0)
-                out_normal = self._model.predict(x_bg, mode="normal")
+            try:
+                for i, inputs in enumerate(all_inputs):
+                    x_bg = inputs["image_bg"].unsqueeze(0)
+                    out_normal = self._model.predict(x_bg, mode="normal")
 
-                x = inputs["image"].unsqueeze(0)
-                out_shear = self._model.predict(x, mode="shear")
+                    x = inputs["image"].unsqueeze(0)
+                    out_shear = self._model.predict(x, mode="shear")
 
-                sensor_outputs[f"sensor_{i}"] = {
-                    "normal": out_normal["normal"],
-                    "shear": out_shear["shear"],
-                }
+                    sensor_outputs[f"sensor_{i}"] = {
+                        "normal": out_normal["normal"],
+                        "shear": out_shear["shear"],
+                    }
 
-                shear = (
-                    out_shear["shear"].cpu().detach().squeeze().permute(1, 2, 0).numpy()
-                )
-                sensor_shears.append(shear)
+                    shear = (
+                        out_shear["shear"].cpu().detach().squeeze().permute(1, 2, 0).numpy()
+                    )
+                    sensor_shears.append(shear)
 
-                if not self._visualize:
-                    continue
+                    if not self._visualize:
+                        continue
 
-                img_fg = inputs["image"][0:3].permute(1, 2, 0).cpu().numpy()
-                img_fg = cv2.GaussianBlur(img_fg, (5, 5), 0)
-                self._img_buffers[i].append(img_fg)
+                    img_fg = inputs["image"][0:3].permute(1, 2, 0).cpu().numpy()
+                    img_fg = cv2.GaussianBlur(img_fg, (5, 5), 0)
+                    self._img_buffers[i].append(img_fg)
 
-                normal_unmask = self._normalize_image(out_normal["normal"])
-                if normal_unmask.mean() > 0.4:
-                    normal_unmask = 1.0 - normal_unmask
+                    normal_unmask = self._normalize_image(out_normal["normal"])
+                    if normal_unmask.mean() > 0.4:
+                        normal_unmask = 1.0 - normal_unmask
 
-                mask = self._normal2mask(
-                    normal_unmask,
-                    self._bg_templates[i],
-                    self._MASK_BORDER,
-                    self._MASK_RATIO,
-                    self._MASK_CLIP,
-                )
-                avg_img = np.mean(np.array(self._img_buffers[i]), axis=0)
-                if avg_img.std() <= self._contact_threshold:
-                    mask = torch.zeros_like(mask)
+                    mask = self._normal2mask(
+                        normal_unmask,
+                        self._bg_templates[i],
+                        self._MASK_BORDER,
+                        self._MASK_RATIO,
+                        self._MASK_CLIP,
+                    )
+                    avg_img = np.mean(np.array(self._img_buffers[i]), axis=0)
+                    if avg_img.std() <= self._contact_threshold:
+                        mask = torch.zeros_like(mask)
 
-                normal = (normal_unmask * mask).cpu().numpy().squeeze()
-                normal = cv2.dilate(normal, np.ones((5, 5), np.uint8), iterations=3)
-                normal = cv2.erode(normal, np.ones((5, 5), np.uint8), iterations=2)
-                normal = cv2.GaussianBlur(normal, (15, 15), 0)
-                sensor_normals.append(normal)
+                    normal = (normal_unmask * mask).cpu().numpy().squeeze()
+                    normal = cv2.dilate(normal, np.ones((5, 5), np.uint8), iterations=3)
+                    normal = cv2.erode(normal, np.ones((5, 5), np.uint8), iterations=2)
+                    normal = cv2.GaussianBlur(normal, (15, 15), 0)
+                    sensor_normals.append(normal)
+            except Exception as e:
+                # A dead/crashed worker process (predict()'s RuntimeError, or
+                # an EOFError off its result queue) must not kill this thread
+                # with an uncaught exception — the caller (a GUI background
+                # thread) would lose whatever tactile_images were already
+                # collected and never see the run stop. Return what we have.
+                print(f"Force model prediction failed ({e}); stopping force controller.")
+                return tactile_images
 
             if not sensor_shears:
                 continue
@@ -253,6 +279,9 @@ class SparshForceController:
             )
             if stabilized:
                 print("controller stabilized")
+                if not self._interactive:
+                    print("Done")
+                    return tactile_images
                 user_input = input("Press Enter to continue or type 'exit' to quit: ")
                 if user_input.strip().lower() == "":
                     print("Done")
@@ -304,6 +333,19 @@ class SparshForceController:
         if self._combination_method == "concat":
             return torch.cat(values, dim=0)
         raise ValueError(f"Unknown combination method: {self._combination_method!r}")
+
+    def close(self) -> None:
+        """Release the underlying force model (e.g. terminate its worker process).
+
+        Relying on SparshForceEstimatorProcess.__del__ alone is not enough —
+        GC timing isn't guaranteed, and a still-referenced controller (held by
+        a GUI app) can outlive the point where its process should be torn
+        down. Call this explicitly during app cleanup, after run() has
+        returned (via stop_event) so no in-flight predict() call is dropped.
+        """
+        close = getattr(self._model, "close", None)
+        if callable(close):
+            close()
 
     # -- Gripper control ------------------------------------------------------
 
@@ -443,6 +485,8 @@ def demo(
     force_controller_parameters: Optional[dict] = None,
     *,
     run_model: bool = False,
+    stop_event: Optional[threading.Event] = None,
+    interactive: bool = True,
 ) -> "SparshForceController":
     """
     Factory used by the collection script to build a SparshForceController.
@@ -459,6 +503,10 @@ def demo(
         run_model:                   If True, start the control loop immediately
                                      (blocking). Pass False to get the controller
                                      back and call run_model() yourself.
+        stop_event:                  Forwarded to SparshForceController — set it
+                                     from another thread to interrupt run().
+        interactive:                 Forwarded to SparshForceController. Set False
+                                     when run() will execute on a background thread.
 
     Returns:
         Configured SparshForceController (already running if run_model=True).
@@ -477,6 +525,8 @@ def demo(
         sensors=builders,
         robot=robot,
         force_controller_parameters=force_controller_parameters or {},
+        stop_event=stop_event,
+        interactive=interactive,
     )
 
     if run_model:

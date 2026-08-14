@@ -25,10 +25,9 @@ from datetime import datetime
 import cv2
 import numpy as np
 import torch
-from PIL import Image
 
 from touch.force.sparsh.digit_force_controller import SparshForceController
-from touch.force.sparsh.digit_inputs_builder import SparshInputBuilder, compute_diff
+from touch.force.sparsh.digit_inputs_builder import SparshInputBuilder
 from touch.force.sparsh.digit_force_estimator import SparshForceEstimatorProcess
 from touch.real.digit import DigitSensor
 from hardware.robot.franka_rpc_client import FrankaRPCClient
@@ -45,16 +44,6 @@ serial_numbers = {
     0: "D20866",
     1: "D20955",
 }
-
-def _bg_template(builder: SparshInputBuilder, model: SparshForceEstimatorProcess) -> torch.Tensor:
-    """Per-sensor background template used to mask the raw normal-force prediction."""
-    bg = compute_diff(builder.bg, builder.bg)
-    bg_pil = Image.fromarray(bg)
-    bg_t = builder.transform_resize(bg_pil).unsqueeze(0)
-    bg_t = torch.cat([bg_t, bg_t], dim=1)
-    outputs = model.predict(bg_t)
-    return SparshForceController._normalize_image(outputs["normal"]).squeeze()
-
 
 def _to_heatmap(normal_arr: np.ndarray) -> np.ndarray:
     arr = (normal_arr * 255).astype(np.uint8)
@@ -169,7 +158,8 @@ def main():
 
     print("\nCapturing background ...")
     builders = [SparshInputBuilder(sensor=s) for s in sensors]
-    bg_templates = [_bg_template(b, model) for b in builders]
+    controller = SparshForceController(force_model=model, sensors=builders, robot=robot, visualize=True)
+    bg_templates = controller._bg_templates
     print("  Ready.\n")
 
     img_buffers = [deque(maxlen=5) for _ in sensors]
@@ -327,11 +317,11 @@ def main():
 
                 x_bg = inputs["image_bg"].unsqueeze(0)
                 out = model.predict(x_bg, mode="normal")
-                normal_unmask = SparshForceController._normalize_image(out["normal"])
+                normal_unmask = controller._normalize_image(out["normal"])
                 if normal_unmask.mean() > 0.4:
                     normal_unmask = 1.0 - normal_unmask
 
-                mask = SparshForceController._normal2mask(
+                mask = controller._normal2mask(
                     normal_unmask, bg_templates[i], MASK_BORDER, MASK_RATIO, MASK_CLIP
                 )
                 if not in_contact:

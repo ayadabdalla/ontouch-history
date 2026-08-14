@@ -1,4 +1,5 @@
 import multiprocessing as mp
+import signal
 from functools import partial
 from pathlib import Path
 from typing import Dict, Tuple, Union
@@ -96,6 +97,17 @@ def _sparsh_worker_loop(
     task_checkpoint, encoder_checkpoint, encoder_type, ssl_model_size,
     img_size, in_chans, device, req_q, res_q,
 ):
+    # mp.get_context("spawn") does not give this process its own process
+    # group, so a Ctrl+C at the terminal delivers SIGINT here too — not just
+    # to the parent. Python's default SIGINT handler raises KeyboardInterrupt,
+    # which is a BaseException and slips past the `except Exception` guards
+    # below, killing this process mid-request without going through
+    # SparshForceEstimatorProcess.close()'s normal shutdown. That abrupt exit
+    # is what the multiprocessing resource_tracker reports as leaked
+    # semaphores. Ignore SIGINT here; the parent is the only one allowed to
+    # stop this loop, via the None sentinel sent by close().
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
     try:
         estimator = SparshForceEstimator(
             task_checkpoint=task_checkpoint,

@@ -33,25 +33,28 @@ class RealSenseCamera(CameraInterface):
         config.enable_device(serial_number)
         config.enable_stream(rs.stream.color, cfg.width, cfg.height, rs.format.bgr8, cfg.fps)
         config.enable_stream(rs.stream.depth, cfg.width, cfg.height, rs.format.z16, cfg.fps)
-        if expose:
-            sensors = selected_device.query_sensors()
-            color_sensor = None
-            for sensor in sensors:
-                if sensor.is_color_sensor() and serial_number != "218622278131":
-                    color_sensor = sensor
-                    break
-            if serial_number == "218622278131":
-                color_sensor = sensors[0]
-            if color_sensor is not None:
-                try:
+        sensors = selected_device.query_sensors()
+        color_sensor = None
+        for sensor in sensors:
+            if sensor.is_color_sensor() and serial_number != "218622278131":
+                color_sensor = sensor
+                break
+        if serial_number == "218622278131":
+            color_sensor = sensors[0]
+        if color_sensor is not None:
+            try:
+                if expose:
                     if color_sensor.supports(rs.option.enable_auto_exposure):
                         color_sensor.set_option(rs.option.enable_auto_exposure, 0)
                     if color_sensor.supports(rs.option.exposure):
                         color_sensor.set_option(rs.option.exposure, 32000)
                     if color_sensor.supports(rs.option.gain):
                         color_sensor.set_option(rs.option.gain, 64)
-                except Exception as e:
-                    print(f"Failed to set exposure/gain: {e}")
+                else:
+                    if color_sensor.supports(rs.option.enable_auto_exposure):
+                        color_sensor.set_option(rs.option.enable_auto_exposure, 1)
+            except Exception as e:
+                print(f"Failed to set exposure/gain: {e}")
         profile = self.pipeline.start(config)
         color_stream = profile.get_stream(rs.stream.color).as_video_stream_profile()
         print("Color Intrinsics:", color_stream.get_intrinsics())
