@@ -35,7 +35,8 @@ from touch.virtual.model_based.vision2touch.utils.d2t_utils import ensure_dir, s
 def build_dataset(args, discovery=None):
     kwargs = dict(
         source=args.base,
-        contact_max_m=args.contact_max_m,
+        contact_threshold=args.contact_threshold,
+        contact_window=args.contact_window,
         far_clip_m=args.far_clip_m,
         side=args.side,
         require_both_contact=args.require_both_contact,

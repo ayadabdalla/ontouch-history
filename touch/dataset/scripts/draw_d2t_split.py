@@ -20,11 +20,16 @@ import random
 import sys
 from collections import defaultdict
 from datetime import date
+from glob import glob
 
 from omegaconf import OmegaConf
 
+import numpy as np
+
 from touch.dataset.discovery import discover_interactive_controller
-from touch.dataset.d2t_dataset import list_depth_files, _contact_indices
+from touch.dataset.d2t_dataset import (
+    CONTACT_THRESHOLD, CONTACT_WINDOW, digit_contact_flags, list_depth_files,
+)
 from touch.dataset.splits import instance_of, type_of
 
 DEFAULT_OUT = os.path.join(
@@ -32,15 +37,34 @@ DEFAULT_OUT = os.path.join(
 )
 
 
-def count_samples(rec, contact_max_m: float, far_clip_m: float) -> int:
+def count_samples(rec, contact_threshold: float, contact_window: int, bg_frame: int = 3) -> int:
     """Both-contact dataset samples for one recording (frames in contact on both sides × 2)."""
     if rec.contact_depth_patches_dir is None:
         return 0
-    left = list_depth_files(rec.contact_depth_patches_dir, "cam_left")
-    right = list_depth_files(rec.contact_depth_patches_dir, "cam_right")
-    li = set(_contact_indices(left, contact_max_m, far_clip_m))
-    ri = set(_contact_indices(right, contact_max_m, far_clip_m))
-    return 2 * len(li & ri)
+    n_patches = min(
+        len(list_depth_files(rec.contact_depth_patches_dir, "cam_left")),
+        len(list_depth_files(rec.contact_depth_patches_dir, "cam_right")),
+    )
+    left = digit_contact_flags(
+        sorted(glob(os.path.join(rec.digit_left_dir, "*"))), bg_frame, contact_threshold, contact_window
+    )
+    right = digit_contact_flags(
+        sorted(glob(os.path.join(rec.digit_right_dir, "*"))), bg_frame, contact_threshold, contact_window
+    )
+
+    # Depth-patch index → recording (digit) frame index, same mapping D2TDataset uses.
+    manifest_path = os.path.join(rec.contact_depth_patches_dir, "contact_depth_patches_index.npz")
+    if os.path.exists(manifest_path):
+        with np.load(manifest_path, allow_pickle=True) as m:
+            rec_idxs = m["recording_frame_idx"][:n_patches] if "recording_frame_idx" in m else np.arange(n_patches)
+    else:
+        rec_idxs = np.arange(n_patches)
+
+    n = sum(
+        1 for i in rec_idxs
+        if 0 <= i < len(left) and 0 <= i < len(right) and left[i] and right[i]
+    )
+    return 2 * n
 
 
 def main() -> None:
@@ -49,8 +73,10 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--min-samples", type=int, default=40,
                     help="instance eligibility threshold (both-contact samples)")
-    ap.add_argument("--contact-max-m", type=float, default=0.04)
-    ap.add_argument("--far-clip-m", type=float, default=10.0)
+    ap.add_argument("--contact-threshold", type=float, default=CONTACT_THRESHOLD,
+                    help="DIGIT-signal std-dev above which a frame counts as contact")
+    ap.add_argument("--contact-window", type=int, default=CONTACT_WINDOW,
+                    help="rolling window length for the contact detector")
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--force", action="store_true",
                     help="overwrite an existing split file")
@@ -63,14 +89,14 @@ def main() -> None:
     # Count samples per instance, grouped by type.
     counts_by_type: dict = defaultdict(dict)
     for rec in discover_interactive_controller(args.source):
-        n = count_samples(rec, args.contact_max_m, args.far_clip_m)
+        n = count_samples(rec, args.contact_threshold, args.contact_window)
         counts_by_type[type_of(rec)][instance_of(rec)] = (
             counts_by_type[type_of(rec)].get(instance_of(rec), 0) + n
         )
 
     rule = (
         f"instance eligible if >= {args.min_samples} both-contact samples "
-        f"(contact_max_m={args.contact_max_m}); types with >= 2 eligible instances "
+        f"(digit contact_threshold={args.contact_threshold}); types with >= 2 eligible instances "
         f"get 1 val + 1 test instance drawn uniformly at random; "
         f"all remaining instances are train"
     )

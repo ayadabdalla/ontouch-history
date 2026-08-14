@@ -385,6 +385,17 @@ def write_threed_object_poses(rec_dir: Path, cameras: List[str], cfg) -> None:
         T_robot     = data["T_robot_from_cad"] if "T_robot_from_cad" in data else None
         pca_scale   = data["pca_scale_matrix"] if "pca_scale_matrix" in data else np.eye(3)
         mesh_scale  = float(data["mesh_scale_scalar"]) if "mesh_scale_scalar" in data else 1.0
+        # Silhouette agreement and register/track provenance. Absent from the
+        # older ICP NPZs, so both stay optional — but for FoundationPose these
+        # are the only signals that see a pose sitting on the wrong surface at
+        # a plausible depth, which fitness and RMSE cannot distinguish.
+        mask_iou    = data["mask_iou"] if "mask_iou" in data else None
+        mode_used   = data["mode_used"] if "mode_used" in data else None
+        gate_ok     = data["gate_ok"] if "gate_ok" in data else None
+        # Which tracker produced these poses, for downstream ablation. Absent
+        # from NPZs written before this was recorded — stays "unknown" rather
+        # than defaulting to a guess, so an ablation cannot silently mislabel.
+        tracker     = str(data["tracker"]) if "tracker" in data else "unknown"
         results = [
             ObjectPoseResult(
                 pose_matrix=poses[i],
@@ -394,7 +405,11 @@ def write_threed_object_poses(rec_dir: Path, cameras: List[str], cfg) -> None:
                     "icp_rmse":          float(rmse[i]),
                     "pca_scale_matrix":  pca_scale,
                     "mesh_scale_scalar": mesh_scale,
+                    "tracker":           tracker,
                     **( {"T_robot_from_cad": T_robot[i]} if T_robot is not None else {} ),
+                    **( {"mask_iou": float(mask_iou[i])} if mask_iou is not None else {} ),
+                    **( {"mode_used": str(mode_used[i])} if mode_used is not None else {} ),
+                    **( {"gate_ok": bool(gate_ok[i])} if gate_ok is not None else {} ),
                 },
             )
             for i in range(len(frame_idx))

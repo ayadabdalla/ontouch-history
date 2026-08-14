@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+from collections import deque
 from glob import glob
 from pathlib import Path
 from typing import Dict, List, Literal, Optional, Sequence, Tuple
@@ -10,16 +11,53 @@ import torch
 from torch.utils.data import Dataset
 from torchvision import transforms as T
 
+from touch.force.sparsh.digit_inputs_builder import get_resize_transform, load_sample
+
 from .discovery import D2TRecordingPaths, DiscoveryProtocol, discover_interactive_controller
 
 
-def read_depth_png(path: str, far_clip_m: float = 10.0) -> np.ndarray:
-    """Read 16-bit PNG depth in mm; return float32 in metres with NaN for invalid pixels."""
+# Contact detection constants, mirroring stream_normal_force.py: std-dev of the mean
+# over a rolling window of background-subtracted frames, above which the sensor counts
+# as touching.
+CONTACT_THRESHOLD = 0.017
+CONTACT_WINDOW = 5
+
+# Fill value the renderer leaves where no geometry is in view. The patch cameras sit
+# centimetres from the gel, so an exact 1.000 m reading is the sentinel, never a
+# real surface. Far-plane fills (e.g. 50082 mm) are caught by `far_clip_m` instead.
+DEPTH_SENTINEL_MM = 1000
+
+
+def read_depth_png(
+    path: str,
+    far_clip_m: float = 10.0,
+    sentinel_mm: Optional[int] = DEPTH_SENTINEL_MM,
+) -> np.ndarray:
+    """Read 16-bit PNG depth in mm; return float32 in metres with NaN for invalid pixels.
+
+    Invalid means zero, at/beyond ``far_clip_m``, or equal to ``sentinel_mm``
+    (pass ``None`` to keep sentinel pixels).
+    """
     depth_mm = iio.imread(path).astype(np.uint16)
     depth_m = depth_mm.astype(np.float32) / 1000.0
     invalid = (depth_mm == 0) | (depth_m >= far_clip_m)
+    if sentinel_mm is not None:
+        invalid |= depth_mm == np.uint16(sentinel_mm)
     depth_m[invalid] = np.nan
     return depth_m
+
+
+def depth_patch_is_empty(
+    path: str,
+    far_clip_m: float = 10.0,
+    sentinel_mm: Optional[int] = DEPTH_SENTINEL_MM,
+) -> bool:
+    """True when a rendered patch has no valid pixel left — all NaN/zero/sentinel.
+
+    Such a patch normalizes to a uniformly black image, which is an input the model
+    cannot learn anything from and a target-free pair that only dilutes the loss.
+    """
+    return not bool(np.isfinite(read_depth_png(path, far_clip_m, sentinel_mm)).any())
 
 
 def list_depth_files(folder: str, cam_tag: str) -> List[str]:
@@ -55,22 +93,53 @@ def _rotate_180_np(img: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.rot90(img, 2))
 
 
-def _contact_indices(depth_paths: List[str], contact_max_m: float, far_clip_m: float) -> List[int]:
-    """Return render-frame indices where median valid depth <= contact_max_m."""
-    idxs = []
-    for i, p in enumerate(depth_paths):
-        d = read_depth_png(p, far_clip_m=far_clip_m)
-        valid = np.isfinite(d)
-        if valid.sum() == 0:
-            continue
-        if 0.0 <= float(np.median(d[valid])) <= contact_max_m:
-            idxs.append(i)
-    return idxs
+def digit_contact_flags(
+    digit_paths: List[str],
+    bg_frame: int = 3,
+    threshold: float = CONTACT_THRESHOLD,
+    window: int = CONTACT_WINDOW,
+    img_size: Tuple[int, int] = (224, 224),
+) -> np.ndarray:
+    """Per-frame contact flags read off the DIGIT signal itself.
+
+    Offline port of the streaming detector in
+    ``touch/force/sparsh/scripts/stream_normal_force.py``: each frame is background-
+    subtracted, resized to the Sparsh input size, blurred and pushed into a rolling
+    window; the std-dev of the window mean rises above ``threshold`` once the gel
+    deforms. Returns a bool array aligned with ``digit_paths``.
+
+    ``bg_frame`` is 1-based (same convention as D2TDataset.bg_frame). The window
+    starts empty rather than primed with no-contact frames — recordings begin
+    untouched, so the first frames read as no-contact either way.
+    """
+    import cv2
+
+    flags = np.zeros(len(digit_paths), dtype=bool)
+    if not digit_paths:
+        return flags
+
+    resize = get_resize_transform(img_size)
+    bg_idx = min(max(int(bg_frame) - 1, 0), len(digit_paths) - 1)
+    bg = np.asarray(Image.open(digit_paths[bg_idx]).convert("RGB"))
+
+    buf: deque = deque(maxlen=int(window))
+    for k, p in enumerate(digit_paths):
+        img = np.asarray(Image.open(p).convert("RGB"))
+        fg = resize(load_sample(img, bg)).permute(1, 2, 0).numpy()
+        fg = cv2.GaussianBlur(fg, (5, 5), 0)
+        buf.append(fg)
+        flags[k] = float(np.mean(np.array(buf), axis=0).std()) > threshold
+    return flags
 
 
 class D2TDataset(Dataset):
     """
     Dataset producing (depth_patch, digit_image) pairs filtered to contact frames.
+
+    Contact is detected from the DIGIT signal (see `digit_contact_flags`), not from
+    the rendered depth patch distance. Contact frames whose depth patch carries no
+    geometry at all (all NaN/zero/sentinel) are dropped on top of that — see
+    `depth_patch_is_empty` and `drop_empty_depth`.
 
     Each item:
         x: Tensor [C,H,W] — normalized depth (C=1 grayscale or C=3 Turbo RGB).
@@ -85,8 +154,11 @@ class D2TDataset(Dataset):
         self,
         source: str | Sequence[str],
         discovery: DiscoveryProtocol[D2TRecordingPaths] = discover_interactive_controller,
-        contact_max_m: float = 0.04,
+        contact_threshold: float = CONTACT_THRESHOLD,
+        contact_window: int = CONTACT_WINDOW,
         far_clip_m: float = 10.0,
+        depth_sentinel_mm: Optional[int] = DEPTH_SENTINEL_MM,
+        drop_empty_depth: bool = True,
         side: Literal["left", "right", "both"] = "both",
         require_both_contact: bool = True,
         subtract_background: bool = True,
@@ -101,8 +173,11 @@ class D2TDataset(Dataset):
 
         recordings = discovery(source)
 
-        self.contact_max_m = float(contact_max_m)
+        self.contact_threshold = float(contact_threshold)
+        self.contact_window = int(contact_window)
         self.far_clip_m = float(far_clip_m)
+        self.depth_sentinel_mm = None if depth_sentinel_mm is None else int(depth_sentinel_mm)
+        self.drop_empty_depth = bool(drop_empty_depth)
         self.side = side
         self.require_both_contact = bool(require_both_contact)
         self.rotate_180 = bool(rotate_180)
@@ -150,11 +225,29 @@ class D2TDataset(Dataset):
             n_digit_left = len(digit_left_paths)
             n_digit_right = len(digit_right_paths)
 
-            L_idx = _contact_indices(left_depth_paths, self.contact_max_m, self.far_clip_m)
-            R_idx = _contact_indices(right_depth_paths, self.contact_max_m, self.far_clip_m)
-            valid_frame_idxs = sorted(
-                set(L_idx) & set(R_idx) if self.require_both_contact else set(L_idx) | set(R_idx)
+            # Contact comes from the DIGIT frames, so it is indexed by recording frame;
+            # depth-patch index i maps there through the manifest.
+            left_contact = digit_contact_flags(
+                digit_left_paths, self.bg_frame, self.contact_threshold, self.contact_window
             )
+            right_contact = digit_contact_flags(
+                digit_right_paths, self.bg_frame, self.contact_threshold, self.contact_window
+            )
+
+            valid_frames: List[Tuple[int, int, bool, bool]] = []   # (patch_idx, rec_idx, left, right)
+            for i in range(max(n_left, n_right)):
+                recording_frame_idx = int(manifest['recording_frame_idx'][i]) if (
+                    manifest is not None
+                    and 'recording_frame_idx' in manifest
+                    and i < len(manifest['recording_frame_idx'])
+                ) else i
+                if recording_frame_idx < 0:
+                    continue
+                left_ok = recording_frame_idx < len(left_contact) and bool(left_contact[recording_frame_idx])
+                right_ok = recording_frame_idx < len(right_contact) and bool(right_contact[recording_frame_idx])
+                keep = (left_ok and right_ok) if self.require_both_contact else (left_ok or right_ok)
+                if keep:
+                    valid_frames.append((i, recording_frame_idx, left_ok, right_ok))
 
             left_offset = len(self.left_depth_paths_all)
             right_offset = len(self.right_depth_paths_all)
@@ -168,22 +261,24 @@ class D2TDataset(Dataset):
             self.digit_right_paths_all.extend(digit_right_paths)
 
             left_count = right_count = 0
-            for i in valid_frame_idxs:
-                recording_frame_idx = int(manifest['recording_frame_idx'][i]) if (
-                    manifest is not None
-                    and 'recording_frame_idx' in manifest
-                    and i < len(manifest['recording_frame_idx'])
-                ) else i
-                if self.side in ("left", "both") and i < n_left and recording_frame_idx < n_digit_left and (
-                    not self.require_both_contact and i in L_idx or self.require_both_contact
-                ):
-                    self.samples.append(("left", left_offset + i, i, rec, manifest, digit_left_offset + recording_frame_idx))
-                    left_count += 1
-                if self.side in ("right", "both") and i < n_right and recording_frame_idx < n_digit_right and (
-                    not self.require_both_contact and i in R_idx or self.require_both_contact
-                ):
-                    self.samples.append(("right", right_offset + i, i, rec, manifest, digit_right_offset + recording_frame_idx))
-                    right_count += 1
+            empty_depth = 0
+            for i, recording_frame_idx, left_ok, right_ok in valid_frames:
+                if self.side in ("left", "both") and left_ok and i < n_left and recording_frame_idx < n_digit_left:
+                    if self._is_empty_depth(left_depth_paths[i]):
+                        empty_depth += 1
+                    else:
+                        self.samples.append(("left", left_offset + i, i, rec, manifest, digit_left_offset + recording_frame_idx))
+                        left_count += 1
+                if self.side in ("right", "both") and right_ok and i < n_right and recording_frame_idx < n_digit_right:
+                    if self._is_empty_depth(right_depth_paths[i]):
+                        empty_depth += 1
+                    else:
+                        self.samples.append(("right", right_offset + i, i, rec, manifest, digit_right_offset + recording_frame_idx))
+                        right_count += 1
+
+            if empty_depth:
+                print(f"[dataset] dropped {empty_depth} contact frames with empty depth patches "
+                      f"(all NaN/zero/{self.depth_sentinel_mm}mm sentinel)")
 
             self.recording_sizes[rec.root] = {
                 "left": left_count,
@@ -193,12 +288,20 @@ class D2TDataset(Dataset):
 
         if not self.samples:
             raise RuntimeError(
-                "No samples after contact filtering across all recordings. "
-                f"Check folders and thresholds (contact_max_m={self.contact_max_m}, "
-                f"require_both_contact={self.require_both_contact})."
+                "No samples after contact + empty-depth filtering across all recordings. "
+                f"Check folders and thresholds (contact_threshold={self.contact_threshold}, "
+                f"contact_window={self.contact_window}, "
+                f"require_both_contact={self.require_both_contact}, "
+                f"drop_empty_depth={self.drop_empty_depth}, far_clip_m={self.far_clip_m})."
             )
 
         print(f"[dataset] total samples: {len(self.samples)}")
+
+    def _is_empty_depth(self, depth_path: str) -> bool:
+        """Whether this patch should be dropped for carrying no geometry."""
+        return self.drop_empty_depth and depth_patch_is_empty(
+            depth_path, self.far_clip_m, self.depth_sentinel_mm
+        )
 
     def get_original_nth_bg_by_side(self, nth: int = 3, recording: Optional[D2TRecordingPaths] = None) -> dict:
         """Load the Nth (1-based) Digit frame per side from the given recording, bypassing contact filtering."""
@@ -251,7 +354,7 @@ class D2TDataset(Dataset):
             depth_path = self.right_depth_paths_all[i]
             digit_path = self.digit_right_paths_all[digit_global_idx]
 
-        d_m = read_depth_png(depth_path, far_clip_m=self.far_clip_m)
+        d_m = read_depth_png(depth_path, far_clip_m=self.far_clip_m, sentinel_mm=self.depth_sentinel_mm)
         norm01, lo, hi = _normalize_depth_01(d_m)
 
         if self.rotate_180:
@@ -313,7 +416,6 @@ if __name__ == "__main__":
     base = "/home/opid30up/ontouch/data/recordings"
     ds = D2TDataset(
         source=base,
-        contact_max_m=0.02,
         far_clip_m=10.0,
         side="both",
         require_both_contact=True,

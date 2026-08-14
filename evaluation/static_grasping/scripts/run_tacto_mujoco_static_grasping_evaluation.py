@@ -240,11 +240,14 @@ class TactoMujocoEvaluationPipeline:
 
         # Arm joint mapping (reuse depth_patch_renderer utilities)
         self.arm_idx, self.arm_names = choose_arm_mapping(self.mj_model)
+        self.arm_act_idx = self._map_arm_actuators()
 
         # Gripper actuator
         self.act_id = find_gripper_actuator(self.mj_model)
+        self._finger_qpos_adr = []
         if self.act_id is not None:
             self.ctrl_lo, self.ctrl_hi = detect_ctrl_range(self.mj_model, self.act_id)
+            self._finger_qpos_adr = self._find_finger_qpos_adr()
 
         # Strawberry body handle
         self.strawberry_body_info = find_strawberry_body(self.mj_model)
@@ -305,6 +308,42 @@ class TactoMujocoEvaluationPipeline:
 
         print(f"   Created {len(self.mock_digits)} MockDigitSensor(s): "
               f"{[m.serial for m in self.mock_digits]}")
+
+    def _map_arm_actuators(self):
+        """Actuator id driving each arm joint, or None where there is none."""
+        qpos_to_act = {}
+        for a in range(self.mj_model.nu):
+            if self.mj_model.actuator_trntype[a] != mj.mjtTrn.mjTRN_JOINT:
+                continue
+            jid = int(self.mj_model.actuator_trnid[a, 0])
+            qpos_to_act[int(self.mj_model.jnt_qposadr[jid])] = a
+        return [qpos_to_act.get(int(adr)) for adr in self.arm_idx]
+
+    def _find_finger_qpos_adr(self):
+        """qpos addresses of the slide joints wrapped by the gripper tendon."""
+        if self.mj_model.actuator_trntype[self.act_id] != mj.mjtTrn.mjTRN_TENDON:
+            return []
+        tid = int(self.mj_model.actuator_trnid[self.act_id, 0])
+        adr, num = int(self.mj_model.tendon_adr[tid]), int(self.mj_model.tendon_num[tid])
+        out = []
+        for w in range(adr, adr + num):
+            if self.mj_model.wrap_type[w] != mj.mjtWrap.mjWRAP_JOINT:
+                continue
+            j = int(self.mj_model.wrap_objid[w])
+            if self.mj_model.jnt_type[j] != mj.mjtJoint.mjJNT_SLIDE:
+                continue
+            qadr = int(self.mj_model.jnt_qposadr[j])
+            if qadr not in out:
+                out.append(qadr)
+        return out
+
+    def _ctrl_to_travel(self, ctrl: float) -> float:
+        """Position-servo setpoint (metres of finger travel) for a raw command."""
+        gain = float(self.mj_model.actuator_gainprm[self.act_id][0])
+        bias = float(self.mj_model.actuator_biasprm[self.act_id][1])
+        if abs(bias) < 1e-12:
+            return 0.0
+        return ctrl * gain / -bias
 
     def _initialize_force_controller(self):
         sparsh_cfg = OmegaConf.load(self.cfg.force_control.sparsh_config_path)
@@ -406,22 +445,36 @@ class TactoMujocoEvaluationPipeline:
         )
         gripper_width = self.robot.call("get_gripper_width")["gripper_width"]
 
-        # Set arm joint positions in MuJoCo
+        # Set arm joint positions in MuJoCo. The arm actuators are position
+        # servos whose ctrl defaults to zero, so any stepping below would drag
+        # the arm towards the zero configuration and walk the DIGIT sites off
+        # the commanded pose — park each setpoint on the commanded angle too.
         qpos = joint_positions.flatten()[:7]
         self.mj_data.qpos[self.arm_idx] = qpos
+        for value, act in zip(qpos, self.arm_act_idx):
+            if act is not None:
+                self.mj_data.ctrl[act] = float(value)
         self.mj_data.qvel[:] = 0.0
 
-        # Set gripper
+        # Set gripper. Write the servo setpoint straight into the finger
+        # joints: mj_forward computes actuator force but never integrates, and
+        # sim_steps_per_frame steps (20 ms at the default timestep) is nowhere
+        # near enough for the fingers to travel there, so a bare ctrl write
+        # leaves them at their rest position.
         if self.act_id is not None:
             ctrl = width_to_ctrl(
                 [gripper_width],
                 self.ctrl_lo,
                 self.ctrl_hi,
                 self.cfg.tacto_mujoco.get("gripper_min_width_m", 0.0),
-                self.cfg.tacto_mujoco.get("gripper_max_width_m", 0.13),
+                self.cfg.tacto_mujoco.get("gripper_max_width_m", 0.08),
             )
             if ctrl is not None and len(ctrl) > 0:
-                self.mj_data.ctrl[self.act_id] = float(ctrl[0])
+                cmd = float(ctrl[0])
+                self.mj_data.ctrl[self.act_id] = cmd
+                travel = self._ctrl_to_travel(cmd)
+                for adr in self._finger_qpos_adr:
+                    self.mj_data.qpos[adr] = travel
 
         # Step MuJoCo forward to settle contacts
         mj.mj_forward(self.mj_model, self.mj_data)

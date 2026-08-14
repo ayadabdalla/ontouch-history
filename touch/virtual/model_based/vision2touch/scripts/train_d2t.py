@@ -470,7 +470,8 @@ def build_split_datasets(args):
         return D2TDataset(
             source=args.base,
             discovery=make_instance_discovery(instances),
-            contact_max_m=args.contact_max_m,
+            contact_threshold=args.contact_threshold,
+            contact_window=args.contact_window,
             far_clip_m=args.far_clip_m,
             side=args.side,
             require_both_contact=args.require_both_contact,
@@ -492,7 +493,8 @@ def build_random_sample_datasets(args):
     splits — use the frozen instance split (``split.file``) for any reportable run."""
     ds_full = D2TDataset(
         source=args.base,
-        contact_max_m=args.contact_max_m,
+        contact_threshold=args.contact_threshold,
+        contact_window=args.contact_window,
         far_clip_m=args.far_clip_m,
         side=args.side,
         require_both_contact=args.require_both_contact,

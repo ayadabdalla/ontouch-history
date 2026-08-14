@@ -2,6 +2,38 @@ import logging
 import os
 import xml.etree.ElementTree as ET
 import mujoco as mj
+import numpy as np
+
+
+def make_scaled_mesh_obj(src_mesh_path: str, pca_scale_matrix: np.ndarray,
+                         mesh_scale: float, out_path: str) -> str:
+    """Write a pre-scaled, centred OBJ that matches what the ICP tracker used.
+
+    Applies ``mesh_scale`` (uniform) then ``pca_scale_matrix`` (3×3) to the
+    source mesh vertices — identical to what icp_track_recordings does
+    on-the-fly — and writes the result to ``out_path``.
+    """
+    import open3d as o3d
+    mesh_o3d = o3d.io.read_triangle_mesh(src_mesh_path)
+    mesh_o3d.scale(mesh_scale, center=[0, 0, 0])
+    vertices = np.asarray(mesh_o3d.vertices)
+    centroid = vertices.mean(axis=0)
+    vertices = (vertices - centroid) @ pca_scale_matrix.T
+    mesh_o3d.vertices = o3d.utility.Vector3dVector(vertices)
+    mesh_o3d.compute_vertex_normals()
+    o3d.io.write_triangle_mesh(out_path, mesh_o3d)
+    logging.info("Wrote pre-scaled mesh OBJ: %s  (mesh_scale=%.4g)", out_path, mesh_scale)
+    return out_path
+
+
+def find_source_mesh(threed_object_dir: str, pose_keys) -> str | None:
+    """First ``<threed_object_dir>/<key>/mesh.ply`` that exists, in pose-key order."""
+    for key in pose_keys:
+        candidate = os.path.join(threed_object_dir, key, "mesh.ply")
+        if os.path.isfile(candidate):
+            logging.info("Using mesh from key '%s': %s", key, candidate)
+            return candidate
+    return None
 
 
 def patch_object_mesh_in_xml(xml_path: str, replacement_mesh_path: str, scale=None, object_body_name: str = "strawberry") -> str:

@@ -71,7 +71,7 @@ def detect_ctrl_range(model, act_id):
     if not np.isfinite(hi): hi = 255.0
     return float(lo), float(hi)
 
-def width_to_ctrl(width_series, lo, hi, GRIPPER_MIN_WIDTH_M=0.0, GRIPPER_MAX_WIDTH_M=0.13):
+def width_to_ctrl(width_series, lo, hi, GRIPPER_MIN_WIDTH_M=0.0, GRIPPER_MAX_WIDTH_M=0.08):
     """
     Convert gripper widths to actuator ctrl within [lo, hi].
 

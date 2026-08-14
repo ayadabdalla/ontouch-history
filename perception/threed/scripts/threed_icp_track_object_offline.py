@@ -6,8 +6,8 @@ import open3d as o3d
 import trimesh
 from omegaconf import OmegaConf
 from tqdm import tqdm
-
-from perception.threed.recording_io import (
+from perception.threed.utils import estimate_mesh_scale
+from perception.threed.io_utils import (
     depth_to_pcd,
     discover_recordings,
     find_mesh_path,
@@ -174,8 +174,8 @@ def run_icp(cad_pcd_centred: o3d.geometry.PointCloud,
             obs_pcd_camera: o3d.geometry.PointCloud,
             centroid_camera: np.ndarray,
             cfg_icp,
-            scale_matrix: np.ndarray | None = None,
-            obs_extent: float | None = None,
+            scale_matrix: np.ndarray,
+            obs_extent: float,
             prev_R_icp: np.ndarray | None = None):
     """Align centred CAD to observation; return (T_camera_from_cad, fitness, rmse).
 
@@ -183,12 +183,9 @@ def run_icp(cad_pcd_centred: o3d.geometry.PointCloud,
     the returned transform:  p_cam = T_camera_from_cad @ [p_cad_original; 1]
     i.e.  T[:3,:3] = R_icp @ scale_matrix.
 
-    If obs_extent is given, geometric ICP parameters are resolved as fractions
-    of it when the corresponding *_fraction keys are present in cfg_icp.
+    Geometric ICP parameters are resolved as fractions of obs_extent when the
+    corresponding *_fraction keys are present in cfg_icp.
     """
-    if obs_extent is None:
-        obs_extent = pca_max_extent(obs_pcd_camera)
-
     vs        = _resolve("voxel_size_fraction",    "voxel_size_m",    cfg_icp, obs_extent)
     max_corr  = _resolve("max_corr_dist_fraction", "max_corr_dist_m", cfg_icp, obs_extent)
     nr        = _resolve("normal_radius_fraction",  "normal_radius_m", cfg_icp, obs_extent)
@@ -198,14 +195,11 @@ def run_icp(cad_pcd_centred: o3d.geometry.PointCloud,
               f"max_corr={max_corr*1000:.2f}mm  normal_r={nr*1000:.2f}mm")
         run_icp._printed_params = True
 
-    if scale_matrix is not None:
-        pts_scaled = np.asarray(cad_pcd_centred.points) @ scale_matrix.T
-        cad_scaled = o3d.geometry.PointCloud()
-        cad_scaled.points = o3d.utility.Vector3dVector(pts_scaled)
-        if cad_pcd_centred.has_colors():
-            cad_scaled.colors = cad_pcd_centred.colors
-    else:
-        cad_scaled = o3d.geometry.PointCloud(cad_pcd_centred)
+    pts_scaled = np.asarray(cad_pcd_centred.points) @ scale_matrix.T
+    cad_scaled = o3d.geometry.PointCloud()
+    cad_scaled.points = o3d.utility.Vector3dVector(pts_scaled)
+    if cad_pcd_centred.has_colors():
+        cad_scaled.colors = cad_pcd_centred.colors
 
     obs_centred = o3d.geometry.PointCloud(obs_pcd_camera)
     obs_centred.translate(-obs_centred.get_center())
@@ -310,7 +304,7 @@ def run_icp(cad_pcd_centred: o3d.geometry.PointCloud,
     R_icp = best_T[:3, :3]
     t_icp = best_T[:3, 3]
     T_camera_from_cad = np.eye(4)
-    T_camera_from_cad[:3, :3] = R_icp @ (scale_matrix if scale_matrix is not None else np.eye(3))
+    T_camera_from_cad[:3, :3] = R_icp @ scale_matrix
     T_camera_from_cad[:3, 3] = t_icp + centroid_camera
 
     return T_camera_from_cad, best_fitness, best_rmse, R_icp, icp_method
@@ -328,15 +322,17 @@ def run_camera_pipeline(
     meta: dict,
     cfg,
     obj_cfg,
-    shared_scale_matrix: np.ndarray | None = None,
+    shared_scale_matrix: np.ndarray,
     mesh_scale: float = 1.0,
     mesh_path: "Path | None" = None,
 ) -> np.ndarray | None:
     """Run the full ICP pipeline for one camera in one recording.
 
-    shared_scale_matrix: if provided (from the reference camera), skip the local
-    PCA scale estimation and use this matrix instead.  obs_extent is still
-    computed from this camera's own observations.
+    shared_scale_matrix: the recording-wide mesh->metric scale, resolved once by
+    the caller via estimate_mesh_scale (reference camera first, any other camera
+    as fallback -- same ordered algorithm as the FoundationPose script).
+    obs_extent is still computed from this camera's own observations, since it
+    also resolves the fractional ICP geometric parameters.
 
     Returns the pca_scale_matrix used (or None on early exit).
     """
@@ -427,9 +423,10 @@ def run_camera_pipeline(
     # --- ICP loop ---
     T_camera_list, T_robot_list = [], []
     centroid_list, fitness_list, rmse_list, frame_idx_list = [], [], [], []
+    method_list: list[str] = []   # per-frame ICP variant actually used
     n_colored, n_fallback = 0, 0
-    # scale_matrix: pre-set from ref camera or computed locally at pca_scale_frame.
-    scale_matrix: np.ndarray | None = shared_scale_matrix
+    # scale_matrix: recording-wide, resolved by the caller.
+    scale_matrix: np.ndarray = shared_scale_matrix
     obs_extent:   float | None     = None  # PCA extent of this camera's observation [m]
     best_frames = load_best_frames(recording_dir)
     _PCA_SCALE_FRAME = best_frames[cam_name]["frame_idx"] if cam_name in best_frames else int(cfg.get("pca_scale_frame", 5))  # first valid frame at or after this file index
@@ -515,21 +512,16 @@ def run_camera_pipeline(
                     continue
                 centroid = np.asarray(obs_pcd.points).mean(axis=0)
 
-        # Compute obs_extent at the first valid frame at or after _PCA_SCALE_FRAME;
-        # also compute scale locally if not shared from the reference camera.
+        # Compute obs_extent at the first valid frame at or after _PCA_SCALE_FRAME.
+        # It only resolves the fractional ICP geometric parameters — the scale
+        # itself comes from the caller.
         if obs_extent is None and file_idx >= _PCA_SCALE_FRAME:
             obs_extent = pca_max_extent(obs_pcd)
-            if scale_matrix is None:
-                cad_extent = pca_max_extent(cad_pcd)
-                s = obs_extent / cad_extent
-                scale_matrix = s * np.eye(3)
-                print(f"    Isotropic scale from file_idx={file_idx}: {s:.4f}  "
-                      f"(obs={obs_extent*1000:.1f}mm  cad={cad_extent*1000:.1f}mm)")
-            else:
-                print(f"    obs_extent from file_idx={file_idx}  [scale shared from ref camera]")
+            print(f"    obs_extent from file_idx={file_idx}: "
+                  f"{obs_extent*1000:.1f}mm  [recording-wide scale from caller]")
 
-        # Wait until both scale_matrix and obs_extent are ready before running ICP.
-        if scale_matrix is None or obs_extent is None:
+        # Wait until obs_extent is ready before running ICP.
+        if obs_extent is None:
             continue
 
         # Skip ICP for frames before the configured start frame.
@@ -554,6 +546,7 @@ def run_camera_pipeline(
         fitness_list.append(fitness)
         rmse_list.append(rmse)
         frame_idx_list.append(file_idx)
+        method_list.append(used_method)
 
         T_robot_list.append(cam2robot @ T_cam)
 
@@ -574,6 +567,12 @@ def run_camera_pipeline(
     out = out_dir / cfg.output_pattern.format(camera=cam_name)
 
     save_dict = {
+        # Tracker provenance, so downstream can ablate ICP vs FoundationPose
+        # without inferring it from which optional metrics happen to be present.
+        "tracker":                    "icp",
+        # Per-frame variant, same key FoundationPose uses for register/track —
+        # here colored_icp vs the point_to_point fallback.
+        "mode_used":                  np.array(method_list),
         "T_camera_from_cad":          np.array(T_camera_list),
         "centroid_in_camera":         np.array(centroid_list),
         "icp_fitness":                np.array(fitness_list),
@@ -581,7 +580,7 @@ def run_camera_pipeline(
         "frame_idx":                  np.array(frame_idx_list),
         "mesh_path":                  str(mesh_path or get_mesh_path(recording_dir, cfg, obj_cfg)),
         "cad_centroid_in_mesh_frame": cad_centroid,
-        "pca_scale_matrix":           scale_matrix if scale_matrix is not None else np.eye(3),
+        "pca_scale_matrix":           scale_matrix,
         "mesh_scale_scalar":          float(mesh_scale),
     }
     save_dict["T_robot_from_cad"] = np.array(T_robot_list)
@@ -645,16 +644,35 @@ def run_pipeline(cfg):
         )
         print(f"  {len(cad_pcd.points)} sample points, "
               f"centroid (before centering): {np.round(cad_centroid, 4)}")
-        shared_scale_matrix: np.ndarray | None = None
+        # SAM3D meshes are not reliably metric — estimate the isotropic
+        # correction ONCE per recording from the reference camera's observation
+        # (any other camera as fallback), then use it for every camera.  Same
+        # ordered algorithm as the FoundationPose script: without it, a
+        # reference camera that is absent or fails the scale guards leaves each
+        # camera deriving its own scale, so one recording ends up with a
+        # different pca_scale_matrix per camera.
+        scale_mesh = trimesh.load(str(mesh_path), force="mesh")
+        if mesh_scale != 1.0:
+            scale_mesh.apply_scale(mesh_scale)
+        pca_scale = None
         for cam_name in ordered_cameras:
-            scale = run_camera_pipeline(
+            pca_scale = estimate_mesh_scale(
+                rec_dir, cam_name, scale_mesh, meta, cfg, obj_cfg
+            )
+            if pca_scale is not None:
+                break
+        if pca_scale is None:
+            print("  [SKIP] could not estimate mesh scale from any camera")
+            continue
+        shared_scale_matrix = pca_scale * np.eye(3)
+
+        for cam_name in ordered_cameras:
+            run_camera_pipeline(
                 rec_dir, cam_name, cad_pcd, cad_centroid, meta, cfg, obj_cfg,
-                shared_scale_matrix=None if cam_name == ref_cam else shared_scale_matrix,
+                shared_scale_matrix=shared_scale_matrix,
                 mesh_scale=mesh_scale,
                 mesh_path=mesh_path,
             )
-            if cam_name == ref_cam and scale is not None:
-                shared_scale_matrix = scale
 
         write_threed_object_poses(rec_dir, cameras, cfg)
 

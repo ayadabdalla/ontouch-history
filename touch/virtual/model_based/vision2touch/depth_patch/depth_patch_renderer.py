@@ -63,7 +63,7 @@ class DepthPatchRenderer:
         render_height: int = 320,
         cameras: Optional[List[str]] = None,
         gripper_min_width_m: float = 0.0,
-        gripper_max_width_m: float = 0.13,
+        gripper_max_width_m: float = 0.08,
         gripper_default_cmd: float = 0.0,
         object_mesh_path: Optional[str] = None,
         object_scale_path: Optional[str] = None,
@@ -121,6 +121,12 @@ class DepthPatchRenderer:
         self.arm_idx, self.arm_names = choose_arm_mapping(self.model)
         logging.info("Arm mapping: %s", list(zip(range(7), self.arm_names, self.arm_idx)))
 
+        # Actuator per arm joint. The arm actuators are position servos whose
+        # ctrl defaults to zero, so anything that steps the model drives every
+        # joint towards the zero configuration; set_robot_state holds them at the
+        # commanded pose instead.
+        self.arm_act_idx = self._map_arm_actuators()
+
         # Setup gripper actuator
         self.act_id = find_gripper_actuator(self.model)
         if self.act_id is not None:
@@ -130,6 +136,8 @@ class DepthPatchRenderer:
         else:
             self.ctrl_lo, self.ctrl_hi = 0.0, 255.0
             logging.warning("No gripper actuator found")
+
+        self._warned_sim_steps = False
 
         # Find object body
         self.object_body = find_object_body(self.model, object_body_name)
@@ -156,9 +164,24 @@ class DepthPatchRenderer:
 
         return cam_info
 
+    def _map_arm_actuators(self) -> List[Optional[int]]:
+        """Actuator id driving each arm joint, or None where there is none."""
+        qpos_to_act: Dict[int, int] = {}
+        for a in range(self.model.nu):
+            if self.model.actuator_trntype[a] != mj.mjtTrn.mjTRN_JOINT:
+                continue
+            jid = int(self.model.actuator_trnid[a, 0])
+            qpos_to_act[int(self.model.jnt_qposadr[jid])] = a
+        return [qpos_to_act.get(int(adr)) for adr in self.arm_idx]
+
     def set_robot_state(self, robot_qpos: np.ndarray) -> None:
         """
         Set the robot arm joint positions.
+
+        Also parks each arm actuator's setpoint on the commanded angle. The
+        rendering path is kinematic and never integrates, but ``step_simulation``
+        is public: without this, stepping would drive the arm towards ctrl=0 and
+        walk the DIGIT cameras several millimetres off the requested pose.
 
         Args:
             robot_qpos: Array of 7 joint positions for the robot arm
@@ -167,34 +190,80 @@ class DepthPatchRenderer:
         if len(qpos) < 7:
             raise ValueError(f"Expected 7 joint positions, got {len(qpos)}")
         self.data.qpos[self.arm_idx] = qpos[:7]
+        for value, act in zip(qpos[:7], self.arm_act_idx):
+            if act is not None:
+                self.data.ctrl[act] = float(value)
         self.data.qvel[:] = 0.0
 
     def set_gripper_width(self, gripper_width: Optional[float] = None) -> None:
         """
-        Set the gripper width.
+        Place the fingers for a reported gripper width.
+
+        The width is normalised through ``[gripper_min_width_m,
+        gripper_max_width_m] -> [ctrl_lo, ctrl_hi]`` exactly as before, but the
+        resulting servo setpoint is written straight into the finger joints
+        rather than integrated towards. ``render_frame`` never steps, so a bare
+        ``data.ctrl`` write would leave the fingers at their rest position.
 
         Args:
             gripper_width: Gripper width in meters, normalized [0,1], or raw command.
                           If None, uses default command.
         """
-        if self.act_id is None:
+        travel = self._resolve_finger_travel(gripper_width)
+        if travel is None:
             return
+        for adr in self._finger_qpos_adr():
+            self.data.qpos[adr] = travel
+        if self.act_id is not None:
+            # Keep the actuator setpoint consistent with the placement, so a
+            # caller that does step the model holds the fingers where they are.
+            self.data.ctrl[self.act_id] = self._travel_to_ctrl(travel)
 
+    def _finger_qpos_adr(self) -> List[int]:
+        """qpos addresses of the slide joints on the bodies carrying the DIGIT
+        cameras. Located by structure rather than by name so the renderer keeps
+        working on a scene whose joints are not called ``finger_joint*_0``."""
+        adrs: List[int] = []
+        for cam_id, _ in self.cam_info:
+            body_id = int(self.model.cam_bodyid[cam_id])
+            adr = int(self.model.body_jntadr[body_id])
+            for k in range(int(self.model.body_jntnum[body_id])):
+                j = adr + k
+                if self.model.jnt_type[j] != mj.mjtJoint.mjJNT_SLIDE:
+                    continue
+                qadr = int(self.model.jnt_qposadr[j])
+                if qadr not in adrs:
+                    adrs.append(qadr)
+        return adrs
+
+    def _ctrl_to_travel(self, ctrl: float) -> float:
+        """Position-servo setpoint implied by a raw actuator command."""
+        gain = float(self.model.actuator_gainprm[self.act_id][0])
+        bias = float(self.model.actuator_biasprm[self.act_id][1])
+        if abs(bias) < 1e-12:
+            return 0.0
+        return ctrl * gain / -bias
+
+    def _travel_to_ctrl(self, travel: float) -> float:
+        gain = float(self.model.actuator_gainprm[self.act_id][0])
+        bias = float(self.model.actuator_biasprm[self.act_id][1])
+        if abs(gain) < 1e-12:
+            return self.gripper_default_cmd
+        return float(np.clip(travel * -bias / gain, self.ctrl_lo, self.ctrl_hi))
+
+    def _resolve_finger_travel(self, gripper_width: Optional[float]) -> Optional[float]:
+        """Finger travel in metres for a requested width, or None to leave as is."""
+        if self.act_id is None:
+            return None
         if gripper_width is None:
-            self.data.ctrl[self.act_id] = self.gripper_default_cmd
+            ctrl = self.gripper_default_cmd
         else:
-            # Convert width to control command
-            ctrl = width_to_ctrl(
-                [gripper_width],
-                self.ctrl_lo,
-                self.ctrl_hi,
-                self.gripper_min_width_m,
-                self.gripper_max_width_m
+            converted = width_to_ctrl(
+                [gripper_width], self.ctrl_lo, self.ctrl_hi,
+                self.gripper_min_width_m, self.gripper_max_width_m,
             )
-            if ctrl is not None and len(ctrl) > 0:
-                self.data.ctrl[self.act_id] = float(ctrl[0])
-            else:
-                self.data.ctrl[self.act_id] = self.gripper_default_cmd
+            ctrl = float(converted[0]) if converted is not None and len(converted) else self.gripper_default_cmd
+        return self._ctrl_to_travel(float(ctrl))
 
     def set_object_pose(
         self,
@@ -237,6 +306,11 @@ class DepthPatchRenderer:
         """
         Step the simulation forward.
 
+        Not used by :meth:`render_frame`, which places the scene kinematically.
+        Retained for callers that genuinely want dynamics; note that stepping
+        integrates the object's free joint, so any pose set beforehand will drift
+        (roughly 2 mm of free fall over 10 steps at the default timestep).
+
         Args:
             n_steps: Number of simulation steps to perform
         """
@@ -244,6 +318,11 @@ class DepthPatchRenderer:
         mj.mj_forward(self.model, self.data)
         for _ in range(n_steps):
             mj.mj_step(self.model, self.data)
+
+    def forward(self) -> None:
+        """Recompute kinematics for the current qpos without integrating."""
+        self.data.qvel[:] = 0.0
+        mj.mj_forward(self.model, self.data)
 
     def render_cameras(self) -> RenderOutput:
         """
@@ -289,7 +368,13 @@ class DepthPatchRenderer:
             object_pose: Tuple of (position, quaternion) for the object, or None
             robot_qpos: Array of 7 joint positions for the robot arm
             gripper_width: Gripper width (meters, normalized, or raw command)
-            n_sim_steps: Number of simulation steps before rendering
+            n_sim_steps: Deprecated and ignored. The scene is placed
+                kinematically: every element of it — arm joints, finger travel,
+                object pose — is known exactly, so integrating towards it could
+                only move things away from what was asked for. It did: stepping
+                10 times dropped the object 2.2 mm under gravity and slid the
+                DIGIT cameras 3.7 mm as the unset arm actuators pulled towards
+                the zero configuration.
 
         Returns:
             RenderOutput containing rgb, depth, and depth_mm dictionaries
@@ -327,8 +412,13 @@ class DepthPatchRenderer:
             if not self.set_object_pose(position, quaternion):
                 logging.warning("render_frame: failed to set object pose")
 
-        # Forward dynamics and step
-        self.step_simulation(n_sim_steps)
+        if n_sim_steps and not self._warned_sim_steps:
+            self._warned_sim_steps = True
+            logging.info("render_frame: n_sim_steps=%d ignored — the scene is "
+                         "placed kinematically.", n_sim_steps)
+
+        # Kinematics only: no integration, so nothing drifts off the requested pose.
+        self.forward()
 
         # Render and return
         return self.render_cameras()

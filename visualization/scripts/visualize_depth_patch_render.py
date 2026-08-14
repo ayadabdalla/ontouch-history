@@ -7,10 +7,15 @@ No X11/display needed. View in your local browser:
 VS Code Dev Containers forward the port automatically.
 For plain SSH: ssh -L 5000:localhost:5000 user@host, then open localhost:5000.
 
-Config is read from visualization/cfg/data_visualizer.yaml.
-Relevant keys: base (recording dir), xml_path.
+Which recording to show comes from visualization/cfg/data_visualizer.yaml (key:
+base). Everything that affects the render itself — MuJoCo scene, gripper limits,
+sim steps, pose keys and the ICP quality gates — is read from the dataset
+renderer's own config (touch/dataset/cfg/render_d2t_contact_depth_patches.yaml,
+override with RENDER_D2T_CFG) so this viewer shows exactly the frames that
+render_d2t_contact_depth_patches.py writes to contact_depth_patches/.
 """
 from __future__ import annotations
+import logging
 import os
 import tempfile
 import threading
@@ -19,7 +24,6 @@ from pathlib import Path
 
 import numpy as np
 import cv2
-import open3d as o3d
 import mujoco as mj
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from omegaconf import OmegaConf
@@ -29,13 +33,26 @@ from touch.virtual.model_based.vision2touch.depth_patch.math_renderer_utils impo
 from touch.virtual.model_based.vision2touch.depth_patch.robot_renderer_utils import ensure_Tx7
 from touch.virtual.model_based.vision2touch.depth_patch.gripper_renderer_utils import load_gripper_width_series
 from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import (
-    load_threed_object_poses, best_pose_by_rmse,
+    DEFAULT_DEPTH_INLIER_THRESH_M, DEFAULT_MIN_MASK_IOU, SCORE_TRUNCATED,
+    best_pose_by_rmse, first_pose_scale, load_threed_object_poses, reject_high_rmse_poses,
+)
+from touch.virtual.model_based.vision2touch.depth_patch.object_renderer_utils import (
+    find_source_mesh, make_scaled_mesh_obj,
+)
+from touch.virtual.model_based.vision2touch.depth_patch.file_readers_utils import (
+    load_cam_to_robot, load_depth_inlier_thresh,
 )
 
-POSE_KEYS   = ["orbbec", "rs_D405", "rs_D435"]
-MIN_FITNESS = 0.2
-PORT        = 5000
-FPS         = 10
+RENDER_CFG_PATH = os.environ.get(
+    "RENDER_D2T_CFG",
+    str(Path(__file__).resolve().parents[2] / "touch/dataset/cfg/render_d2t_contact_depth_patches.yaml"),
+)
+PORT = 5000
+FPS  = 10
+
+# Match the renderer's logging so the shared helpers report the mesh key, the
+# pca scale and how many poses the RMSE gate rejected.
+logging.basicConfig(level=logging.INFO, format='[%(levelname)s] %(message)s')
 
 _lock        = threading.Lock()
 _jpeg_frame  = b""
@@ -88,25 +105,15 @@ class MJPEGHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
-def make_scaled_mesh(src, pca_scale, mesh_scale, out):
-    mesh = o3d.io.read_triangle_mesh(src)
-    mesh.scale(mesh_scale, center=[0, 0, 0])
-    verts = np.asarray(mesh.vertices)
-    verts = (verts - verts.mean(axis=0)) @ pca_scale.T
-    mesh.vertices = o3d.utility.Vector3dVector(verts)
-    mesh.compute_vertex_normals()
-    o3d.io.write_triangle_mesh(out, mesh)
-    return out
-
-
 def render_overview(overview_rend, data):
     overview_rend.update_scene(data, camera="orbbec")
     return cv2.cvtColor(overview_rend.render(), cv2.COLOR_RGB2BGR)
 
 
-def build_panel(render_out, cam_names, overview_bgr, traj_idx, n_traj, fitness):
+def build_panel(render_out, cam_names, overview_bgr, frame_idx, rec_idx, fitness):
     ov_label = np.full((18, overview_bgr.shape[1], 3), 20, dtype=np.uint8)
-    cv2.putText(ov_label, f"overview  frame {traj_idx}/{n_traj}  fitness={fitness:.3f}",
+    cv2.putText(ov_label,
+                f"overview  patch {frame_idx:06d}  rec_frame {rec_idx}  fitness={fitness:.3f}",
                 (4, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 220, 180), 1)
     rows = [ov_label, overview_bgr]
 
@@ -128,45 +135,75 @@ def build_panel(render_out, cam_names, overview_bgr, traj_idx, n_traj, fitness):
 def main():
     config_path = Path(__file__).parent.parent / "cfg" / "data_visualizer.yaml"
     args = OmegaConf.load(config_path)
+    cfg = OmegaConf.load(RENDER_CFG_PATH)
+    print(f"[viz] render settings from {RENDER_CFG_PATH}")
+
+    pose_keys = list(cfg.pose["keys"])
 
     # base may be the extracted recording dir itself or an instance dir
     # containing one (the other viz scripts take the instance dir).
     recording_dir = args.base
-    if not os.path.isdir(os.path.join(recording_dir, "threed_object")):
+    if not os.path.isdir(os.path.join(recording_dir, cfg.data_layout.threed_object_dir)):
         candidates = sorted(
             d for d in Path(recording_dir).iterdir()
-            if d.is_dir() and d.name.startswith("extracted_recording")
+            if d.is_dir() and d.name.startswith(cfg.data.extracted_prefix)
         )
         if candidates:
             recording_dir = str(candidates[-1])
             print(f"[viz] base is an instance dir; using recording {recording_dir}")
-    xml_path      = args.xml_path
 
-    threed_dir  = os.path.join(recording_dir, "threed_object")
-    mesh_src    = os.path.join(threed_dir, "orbbec", "mesh.ply")
+    threed_dir  = os.path.join(recording_dir, cfg.data_layout.threed_object_dir)
     npy_path    = os.path.join(threed_dir, "threed_object.npy")
-    traj_path   = os.path.join(recording_dir, "robot_joint_states", "robot_joint_states.npy")
-    widths_path = os.path.join(recording_dir, "gripper_widths")
+    traj_path   = os.path.join(recording_dir, cfg.data_layout.traj)
+    widths_path = os.path.join(recording_dir, cfg.data_layout.gripper_widths)
 
-    poses_by_key, n_frames = load_threed_object_poses(npy_path, POSE_KEYS, camera_to_world=None)
+    mesh_src = find_source_mesh(threed_dir, pose_keys)
+    if mesh_src is None:
+        raise SystemExit(f"No mesh.ply under {threed_dir} for any of {pose_keys}")
 
-    pca_scale = np.eye(3)
-    mesh_scale = 1.0
-    for key in POSE_KEYS:
-        for p, q, f, meta in poses_by_key.get(key, []):
-            if p is not None and "pca_scale_matrix" in meta:
-                pca_scale  = np.asarray(meta["pca_scale_matrix"])
-                mesh_scale = float(meta.get("mesh_scale_scalar", 1.0))
-                break
-        else:
-            continue
-        break
+    cam_to_robot = None
+    cam_to_robot_path = cfg.data_layout.cam_to_robot
+    if cam_to_robot_path and os.path.isfile(str(cam_to_robot_path)):
+        cam_to_robot = load_cam_to_robot(str(cam_to_robot_path))
+        print(f"[viz] loaded cam-to-robot transform from {cam_to_robot_path}")
+
+    poses_by_key, n_frames = load_threed_object_poses(
+        npy_path, pose_keys, camera_to_world=cam_to_robot,
+    )
+    # Same scoring mode the renderer uses, read from the same key — otherwise the
+    # viewer's gate keeps a different set of frames than the ones on disk.
+    score_mode = str(cfg.pose.get("score", SCORE_TRUNCATED))
+    if score_mode == SCORE_TRUNCATED:
+        depth_inlier_thresh_m = load_depth_inlier_thresh(
+            threed_dir,
+            default=float(cfg.pose.get("depth_inlier_thresh_m", DEFAULT_DEPTH_INLIER_THRESH_M)),
+        )
+    else:
+        depth_inlier_thresh_m = DEFAULT_DEPTH_INLIER_THRESH_M
+    reject_high_rmse_poses(
+        poses_by_key, cfg.pose.get("rmse_reject_percentile", None),
+        depth_inlier_thresh_m,
+        max_pose_score_m=cfg.pose.get("max_pose_score_m",
+                                      cfg.pose.get("max_rmse_trunc_m", None)),
+        score=score_mode,
+    )
+    pca_scale, mesh_scale = first_pose_scale(poses_by_key, pose_keys)
 
     tmp = tempfile.NamedTemporaryFile(mode="wb", dir="/tmp", suffix="_scaled.obj", delete=False)
     tmp.close()
-    scaled_mesh = make_scaled_mesh(mesh_src, pca_scale, mesh_scale, tmp.name)
+    scaled_mesh = make_scaled_mesh_obj(mesh_src, pca_scale, mesh_scale, tmp.name)
 
-    renderer      = DepthPatchRenderer(xml_path, object_mesh_path=scaled_mesh, object_body_name="mesh")
+    renderer = DepthPatchRenderer(
+        scene_xml_path=cfg.simulation.xml,
+        render_width=cfg.simulation.render_w,
+        render_height=cfg.simulation.render_h,
+        gripper_min_width_m=cfg.simulation.gripper_min_m,
+        gripper_max_width_m=cfg.simulation.gripper_max_m,
+        gripper_default_cmd=cfg.simulation.gripper_default,
+        object_mesh_path=scaled_mesh,
+        object_scale_path=None,
+        object_body_name=cfg.simulation.object_body,
+    )
     overview_rend = mj.Renderer(renderer.model, width=480, height=360)
     joint_traj    = maybe_deg2rad(ensure_Tx7(np.load(traj_path)))
     widths        = load_gripper_width_series(widths_path)
@@ -178,15 +215,29 @@ def main():
     print(f"Serving at http://localhost:{PORT}")
     print(f"Rendering {n_traj} frames | cameras: {cam_names}")
 
+    print(f"[viz] pose score mode: {score_mode} (tau={depth_inlier_thresh_m:.4f} m)")
+
+    min_fitness = float(cfg.pose.min_fitness)
+    n_sim_steps = int(cfg.simulation.n_sim_steps)
+    save_every  = int(cfg.output.save_every)
+
     frame_dt = 1.0 / FPS
     try:
         while True:
+            # frame_idx counts rendered frames only — same counter the renderer
+            # uses to name cam_*_%06d.png, so the label identifies the patch on disk.
+            frame_idx = 0
             for traj_idx in range(n_traj):
                 t0 = time.time()
-                rec_idx = traj_idx % n_frames if n_frames > 0 else 0
+                if n_frames <= 0:
+                    continue
+                rec_idx = traj_idx % n_frames
 
                 _, pos, quat, fitness, _ = best_pose_by_rmse(
-                    poses_by_key, POSE_KEYS, rec_idx, min_fitness=MIN_FITNESS,
+                    poses_by_key, pose_keys, rec_idx, min_fitness=min_fitness,
+                    min_mask_iou=float(cfg.pose.get("min_mask_iou", DEFAULT_MIN_MASK_IOU)),
+                    depth_inlier_thresh_m=depth_inlier_thresh_m,
+                    score=score_mode,
                 )
                 if pos is None:
                     continue
@@ -195,9 +246,15 @@ def main():
                     object_pose=(pos, quat),
                     robot_qpos=joint_traj[traj_idx],
                     gripper_width=float(widths[traj_idx % len(widths)]),
+                    n_sim_steps=n_sim_steps,
                 )
+                saved = frame_idx % save_every == 0
+                frame_idx += 1
+                if not saved:
+                    continue
+
                 overview = render_overview(overview_rend, renderer.data)
-                set_frame(build_panel(out, cam_names, overview, traj_idx, n_traj, fitness))
+                set_frame(build_panel(out, cam_names, overview, frame_idx - 1, rec_idx, fitness))
 
                 sleep = frame_dt - (time.time() - t0)
                 if sleep > 0:

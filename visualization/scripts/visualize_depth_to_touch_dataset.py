@@ -181,7 +181,8 @@ def main():
     source = [str(b) for b in bases] if bases else args.base
     ds = D2TDataset(
         source=source,
-        contact_max_m=args.contact_max_m,
+        contact_threshold=args.contact_threshold,
+        contact_window=args.contact_window,
         far_clip_m=args.far_clip_m,
         side=args.side,
         require_both_contact=args.require_both_contact,

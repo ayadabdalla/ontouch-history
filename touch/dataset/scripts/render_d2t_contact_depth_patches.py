@@ -17,33 +17,13 @@ import imageio.v2 as iio
 from touch.virtual.model_based.vision2touch.depth_patch.math_renderer_utils import maybe_deg2rad
 from touch.virtual.model_based.vision2touch.depth_patch.robot_renderer_utils import ensure_Tx7
 from touch.virtual.model_based.vision2touch.depth_patch.gripper_renderer_utils import load_gripper_width_series
-from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import best_pose_by_rmse, load_threed_object_poses, reject_high_rmse_poses
-from touch.virtual.model_based.vision2touch.depth_patch.file_readers_utils import recording_root_from_traj
+from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import DEFAULT_DEPTH_INLIER_THRESH_M, DEFAULT_MIN_MASK_IOU, SCORE_TRUNCATED, best_pose_by_rmse, first_pose_scale, load_threed_object_poses, reject_high_rmse_poses
+from touch.virtual.model_based.vision2touch.depth_patch.file_readers_utils import load_cam_to_robot, load_depth_inlier_thresh, recording_root_from_traj
+from touch.virtual.model_based.vision2touch.depth_patch.object_renderer_utils import find_source_mesh, make_scaled_mesh_obj
 from touch.virtual.model_based.vision2touch.depth_patch import DepthPatchRenderer
 from omegaconf import OmegaConf
 
 logging.basicConfig(level=logging.INFO, format='[%(levelname)s] %(message)s')
-
-
-def _make_scaled_mesh_obj(src_mesh_path: str, pca_scale_matrix: np.ndarray,
-                          mesh_scale: float, out_path: str) -> str:
-    """Write a pre-scaled, centred OBJ that matches what the ICP tracker used.
-
-    Applies ``mesh_scale`` (uniform) then ``pca_scale_matrix`` (3×3) to the
-    source mesh vertices — identical to what icp_track_recordings does
-    on-the-fly — and writes the result to ``out_path``.
-    """
-    import open3d as o3d
-    mesh_o3d = o3d.io.read_triangle_mesh(src_mesh_path)
-    mesh_o3d.scale(mesh_scale, center=[0, 0, 0])
-    vertices = np.asarray(mesh_o3d.vertices)
-    centroid = vertices.mean(axis=0)
-    vertices = (vertices - centroid) @ pca_scale_matrix.T
-    mesh_o3d.vertices = o3d.utility.Vector3dVector(vertices)
-    mesh_o3d.compute_vertex_normals()
-    o3d.io.write_triangle_mesh(out_path, mesh_o3d)
-    logging.info("Wrote pre-scaled mesh OBJ: %s  (mesh_scale=%.4g)", out_path, mesh_scale)
-    return out_path
 
 
 # ------------------ config ------------------
@@ -54,43 +34,23 @@ cfg_path = os.environ.get(
 )
 cfg = OmegaConf.load(cfg_path)
 # ------------------ main ------------------
-def _load_cam_to_robot(path):
-    """Load a 4×4 camera-to-robot matrix from a .npy or .npz file."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".npy":
-        mat = np.load(path)
-    elif ext == ".npz":
-        d = np.load(path, allow_pickle=True)
-        mat = None
-        for key in ("cam_to_robot", "T_cam_to_robot", "T", "matrix", "transform"):
-            if key in d:
-                mat = d[key]
-                break
-        if mat is None:
-            raise KeyError(f"None of the expected keys found in {path}: {list(d.keys())}")
-    else:
-        raise ValueError(f"Unsupported cam-to-robot file extension: {ext}")
-    mat = np.asarray(mat)
-    if mat.shape != (4, 4):
-        raise ValueError(f"cam_to_robot must be (4,4), got {mat.shape}")
-    return mat
-
-
 def main():
     # ------------------------------------------------------------------
-    # Load camera-to-robot transform once (used for all recordings when
-    # the offline tracker did not save T_robot_from_cad).
+    # Load camera-to-robot/world transform once (used for all recordings when
+    # the offline tracker did not save T_robot/world_from_cad).
     # ------------------------------------------------------------------
     cam_to_robot = None
     cam_to_robot_path = cfg.data_layout.cam_to_robot
     if cam_to_robot_path and os.path.isfile(str(cam_to_robot_path)):
         try:
-            cam_to_robot = _load_cam_to_robot(cam_to_robot_path)
+            cam_to_robot = load_cam_to_robot(cam_to_robot_path)
             logging.info("Loaded cam-to-robot transform from: %s", cam_to_robot_path)
         except Exception as e:
             logging.warning("Could not load cam-to-robot matrix from %s: %s", cam_to_robot_path, e)
     elif cam_to_robot_path:
         logging.warning("cam_to_robot set but file not found: %s", cam_to_robot_path)
+    else:
+        logging.info("No cam_to_robot path set; will use provided poses as is in world frame, if no T_robot_from_cad is found in threed_object.npy.")
 
     # ------------------------------------------------------------------
     # Walk data.root recursively to collect all recording dirs across all
@@ -134,13 +94,7 @@ def main():
         pose_keys = list(cfg.pose["keys"])
         threed_object_dir = os.path.join(recording_dir, cfg.data_layout.threed_object_dir)
 
-        src_mesh_path = None
-        for key in pose_keys:
-            candidate = os.path.join(threed_object_dir, key, "mesh.ply")
-            if os.path.isfile(candidate):
-                src_mesh_path = candidate
-                logging.info("Using mesh from key '%s': %s", key, src_mesh_path)
-                break
+        src_mesh_path = find_source_mesh(threed_object_dir, pose_keys)
         if src_mesh_path is None:
             logging.warning("No mesh.ply found under %s; skipping recording.", threed_object_dir)
             continue
@@ -153,35 +107,37 @@ def main():
         poses_by_key, n_tracker_frames = load_threed_object_poses(
             npy_path, pose_keys, camera_to_world=cam_to_robot,
         )
-        reject_high_rmse_poses(poses_by_key, cfg.pose.rmse_reject_percentile)
+        # Scoring mode. Explicit rather than inferred from the tracker that
+        # wrote the poses: the stored `tracker` field is there to verify the
+        # choice after the fact, not to make it silently.
+        score_mode = str(cfg.pose.get("score", SCORE_TRUNCATED))
+        # Inlier threshold the tracker used — the truncated-RMSE score is only
+        # comparable against that same tau. Raw mode never consults it, so skip
+        # the lookup rather than log a fallback for an unused number.
+        if score_mode == SCORE_TRUNCATED:
+            depth_inlier_thresh_m = load_depth_inlier_thresh(
+                threed_object_dir,
+                default=float(cfg.pose.get("depth_inlier_thresh_m", DEFAULT_DEPTH_INLIER_THRESH_M)),
+            )
+        else:
+            depth_inlier_thresh_m = DEFAULT_DEPTH_INLIER_THRESH_M
+        reject_high_rmse_poses(
+            poses_by_key, cfg.pose.get("rmse_reject_percentile", None),
+            depth_inlier_thresh_m,
+            max_pose_score_m=cfg.pose.get("max_pose_score_m",
+                                          cfg.pose.get("max_rmse_trunc_m", None)),
+            score=score_mode,
+        )
 
         # Extract pca_scale_matrix / mesh_scale_scalar from the first valid pose.
-        pca_scale_matrix = np.eye(3)
-        mesh_scale_scalar = 1.0
-        _scale_found = False
-        for key in pose_keys:
-            for _p, _q, _f, _meta in poses_by_key.get(key, []):
-                if _p is not None and "pca_scale_matrix" in _meta:
-                    pca_scale_matrix = np.asarray(_meta["pca_scale_matrix"])
-                    mesh_scale_scalar = float(_meta.get("mesh_scale_scalar", 1.0))
-                    logging.info(
-                        "pca_scale_matrix (det=%.4f) mesh_scale=%.4g from key '%s'\n%s",
-                        np.linalg.det(pca_scale_matrix), mesh_scale_scalar, key,
-                        np.array2string(pca_scale_matrix, precision=4, suppress_small=True),
-                    )
-                    _scale_found = True
-                    break
-            if _scale_found:
-                break
-        if not _scale_found:
-            logging.warning("No pca_scale_matrix in pose meta; using identity scale.")
+        pca_scale_matrix, mesh_scale_scalar = first_pose_scale(poses_by_key, pose_keys)
 
         # Write temp OBJ to /tmp to avoid polluting data directories.
         tmp_mesh = tempfile.NamedTemporaryFile(
             mode='wb', dir='/tmp', suffix='_scaled.obj', delete=False
         )
         tmp_mesh.close()
-        scaled_mesh_path = _make_scaled_mesh_obj(
+        scaled_mesh_path = make_scaled_mesh_obj(
             src_mesh_path, pca_scale_matrix, mesh_scale_scalar, tmp_mesh.name
         )
 
@@ -217,6 +173,21 @@ def main():
         # Get camera names from renderer
         cam_names = depth_renderer.get_camera_names()
 
+        # Optionally write each camera's images under the other side's name.
+        # D2TDataset pairs cam_left*/cam_right* patches with digit_left_frames/
+        # digit_right_frames purely by that name, so swapping here is what flips
+        # which real DIGIT each rendered patch is trained against. Nothing about
+        # the scene or the render changes — only the filename and manifest key.
+        out_names = {name: name for name in cam_names}
+        if bool(cfg.simulation.get("swap_sensor_sides", False)):
+            if len(cam_names) != 2:
+                raise ValueError(
+                    f"swap_sensor_sides needs exactly two cameras, got {cam_names}"
+                )
+            out_names = {cam_names[0]: cam_names[1], cam_names[1]: cam_names[0]}
+            logging.info("swap_sensor_sides: writing %s as %s and %s as %s",
+                         cam_names[0], cam_names[1], cam_names[1], cam_names[0])
+
         # Initialize manifest buffers (for .npz)
         manifest = {
             "frame_idx": [],
@@ -225,9 +196,12 @@ def main():
             "pose_source": [],
             "fitness": [],
             "icp_rmse": [],
+            "pose_score_m": [],
+            "mask_iou": [],
+            "tracker": [],
             "pose_success": [],
-            "rgb_paths": {name: [] for name in cam_names},
-            "depth_paths": {name: [] for name in cam_names},
+            "rgb_paths": {out_names[name]: [] for name in cam_names},
+            "depth_paths": {out_names[name]: [] for name in cam_names},
         }
 
         # load timestamps if available
@@ -275,6 +249,9 @@ def main():
                     chosen_key, sel_pos, sel_quat, sel_fitness, sel_meta = best_pose_by_rmse(
                         poses_by_key, pose_keys, recording_frame_idx,
                         min_fitness=float(cfg.pose.min_fitness),
+                        min_mask_iou=float(cfg.pose.get("min_mask_iou", DEFAULT_MIN_MASK_IOU)),
+                        depth_inlier_thresh_m=depth_inlier_thresh_m,
+                        score=score_mode,
                     )
 
                 # Skip frames with no valid pose — no rendering needed
@@ -301,12 +278,13 @@ def main():
                     cam_rgb_paths = {}
                     cam_depth_paths = {}
                     for cam_name in cam_names:
-                        rgb_path   = os.path.join(out_dir, f"{cam_name}_{frame_idx:06d}.png")
-                        depth_path = os.path.join(out_dir, f"{cam_name}_{frame_idx:06d}_depth.png")
+                        out_name   = out_names[cam_name]
+                        rgb_path   = os.path.join(out_dir, f"{out_name}_{frame_idx:06d}.png")
+                        depth_path = os.path.join(out_dir, f"{out_name}_{frame_idx:06d}_depth.png")
                         iio.imwrite(rgb_path, render_output.rgb[cam_name])
                         iio.imwrite(depth_path, render_output.depth_mm[cam_name])
-                        cam_rgb_paths[cam_name] = rgb_path
-                        cam_depth_paths[cam_name] = depth_path
+                        cam_rgb_paths[out_name] = rgb_path
+                        cam_depth_paths[out_name] = depth_path
 
                     # Timestamp: prefer sensor ts if available, else synthetic from frame_dt
                     if timestamps is not None and n_tracker_frames > 0 and 0 <= recording_frame_idx < len(timestamps):
@@ -320,10 +298,14 @@ def main():
                     manifest["pose_source"].append(pose_source)
                     manifest["fitness"].append(fitness_val)
                     manifest["icp_rmse"].append(float(sel_meta.get("rmse", float("nan"))))
+                    manifest["pose_score_m"].append(float(sel_meta.get("pose_score_m", float("nan"))))
+                    manifest["mask_iou"].append(float(sel_meta.get("mask_iou", float("nan"))))
+                    manifest["tracker"].append(str(sel_meta.get("tracker", "unknown")))
                     manifest["pose_success"].append(pose_success)
                     for cam_name in cam_names:
-                        manifest["rgb_paths"][cam_name].append(cam_rgb_paths.get(cam_name, ""))
-                        manifest["depth_paths"][cam_name].append(cam_depth_paths.get(cam_name, ""))
+                        out_name = out_names[cam_name]
+                        manifest["rgb_paths"][out_name].append(cam_rgb_paths.get(out_name, ""))
+                        manifest["depth_paths"][out_name].append(cam_depth_paths.get(out_name, ""))
 
                 frame_idx += 1
 
@@ -335,13 +317,17 @@ def main():
                     last_log = now
                     rmse_val = sel_meta.get("rmse", float("nan"))
                     logging.info(
-                        "frame %d/%d | q=%+.3f | grip=%.1f | pose_from=%s | fitness=%s | rmse=%s | success=%s",
+                        "frame %d/%d | q=%+.3f | grip=%.1fmm | pose_from=%s | fitness=%s | rmse=%s | pose_score=%.2fmm | success=%s",
                         frame_idx, n_traj_frames,
                         float(joint_traj[traj_idx, 0]),
-                        float(depth_renderer.data.ctrl[depth_renderer.act_id]) if depth_renderer.act_id is not None else float('nan'),
+                        # Realised gel gap, not the actuator command: the fingers are
+                        # placed by qpos now, and the ctrl mirror saturates at its
+                        # ctrlrange long before the joint does.
+                        gripper_width * 1e3,
                         pose_source or "None",
                         None if not np.isfinite(fitness_val) else fitness_val,
                         None if not np.isfinite(rmse_val) else rmse_val,
+                        float(sel_meta.get("pose_score_m", float("nan"))) * 1e3,
                         pose_success,
                     )
         logging.info("End of trajectory reached.")
@@ -356,6 +342,10 @@ def main():
             "pose_source": np.array(manifest["pose_source"]),
             "fitness": np.array(manifest["fitness"], dtype=np.float32),
             "icp_rmse": np.array(manifest["icp_rmse"], dtype=np.float32),
+            "pose_score_m": np.array(manifest["pose_score_m"], dtype=np.float32),
+            "mask_iou": np.array(manifest["mask_iou"], dtype=np.float32),
+            "tracker": np.array(manifest["tracker"]),
+            "score_mode": score_mode,
             "pose_success": np.array(manifest["pose_success"], dtype=bool),
         }
         for cam_name, paths in manifest["rgb_paths"].items():
