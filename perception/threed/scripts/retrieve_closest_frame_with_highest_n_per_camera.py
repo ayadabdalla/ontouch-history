@@ -26,6 +26,12 @@ import cv2
 import numpy as np
 from omegaconf import OmegaConf
 
+from perception.threed.frame_stream import (
+    ArrayFrameReader,
+    UnsupportedFrameLayout,
+    open_frame_reader,
+)
+
 _DEFAULT_CFG = os.path.join(os.path.dirname(__file__), "..", "cfg", "create_threed_object_mesh.yaml")
 cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
 
@@ -120,6 +126,39 @@ def find_extracted_dirs(root: str):
                 yield os.path.join(dirpath, d)
 
 
+def as_frame_array(frames: list) -> np.ndarray:
+    """Pack a list of per-frame masks into a (N,) object array of 2-D arrays.
+
+    Explicitly one slot per frame, because `np.array(frames, dtype=object)`
+    broadcasts instead whenever every frame is present and the same shape: it
+    builds an (N, H, W) object array whose elements are per-*pixel* boxed
+    scalars. On a recording of 810 1080x1920 masks that is 13 GB of PyObjects
+    for data that was 1.7 GB of uint8 — and it only ever showed up on the
+    cameras that never dropped a frame, since one None makes the list ragged
+    and quietly dodges the broadcast.
+    """
+    packed = np.empty(len(frames), dtype=object)
+    for i, frame in enumerate(frames):
+        packed[i] = frame
+    return packed
+
+
+def open_depth_reader(depth_path: str):
+    """Frame-at-a-time reader over a recording's depth array.
+
+    Depth is read one frame at a time rather than loaded whole: the extractor
+    passes `dtype=object` keys through untouched, so orbbec's depth array is a
+    ~15 GB pickle of per-pixel Python floats that needs tens of GB of PyObjects
+    to unpickle. Only a layout frame_stream can't walk falls back to a full
+    load, and says so.
+    """
+    try:
+        return open_frame_reader(depth_path)
+    except UnsupportedFrameLayout as e:
+        print(f"  [warn] {e}; loading the whole depth array (this may use a lot of RAM)")
+        return ArrayFrameReader(np.load(depth_path, allow_pickle=True))
+
+
 def depth_to_meters(depth_raw: np.ndarray, scale) -> np.ndarray:
     """Convert a raw depth frame to float32 metres.
 
@@ -134,21 +173,29 @@ def depth_to_meters(depth_raw: np.ndarray, scale) -> np.ndarray:
     return depth_raw.astype(np.float32) * metres_per_unit
 
 
-def compute_mean_depths(masks: np.ndarray, depth_all: np.ndarray, depth_scales) -> np.ndarray:
+def compute_mean_depths(reader, masks, depth_scales, needed: np.ndarray) -> np.ndarray:
     """
     Returns a (N,) array of mean depth (metres) over each frame's valid
-    masked pixels; np.inf where the frame has no mask or no valid depth.
+    masked pixels; np.inf where the frame wasn't needed, has no mask, or has
+    no valid depth.
 
+    Frames come off `reader` one at a time rather than from a fully-loaded
+    array: a recording's depth is tens of GB and stored as an object-dtype
+    pickle of per-pixel Python floats, so loading it whole is what has been
+    OOM-killing this script (see perception/threed/frame_stream.py). Only the
+    frames flagged in `needed` are decoded — the rest are walked past without
+    being materialized.
+
+    reader       : frame reader over the (N, H, W) raw depth array
     masks        : (N, H, W) uint8
-    depth_all    : (N, H, W) raw depth
     depth_scales : scalar or (N,) array of scale factors (see depth_to_meters
                    for the metres-per-unit / units-per-metre auto-detection),
                    or None for orbbec (mm → m via 1e-3)
+    needed       : (N,) bool — which frames to actually decode
     """
-    N = len(masks)
-    mean_depths = np.full(N, np.inf, dtype=np.float64)
-    for t in range(N):
-        if masks[t] is None:
+    mean_depths = np.full(len(masks), np.inf, dtype=np.float64)
+    for t, depth_raw in reader.iter_frames(needed=needed):
+        if t >= len(masks) or masks[t] is None:
             continue
         binary = masks[t] > 0
         if not binary.any():
@@ -156,7 +203,7 @@ def compute_mean_depths(masks: np.ndarray, depth_all: np.ndarray, depth_scales) 
         scale_t = None if depth_scales is None else (
             depth_scales[t] if hasattr(depth_scales, "__len__") else depth_scales
         )
-        depth_m = depth_to_meters(depth_all[t], scale_t)
+        depth_m = depth_to_meters(depth_raw, scale_t)
         valid = binary & (depth_m > 0)
         if valid.any():
             mean_depths[t] = depth_m[valid].mean()
@@ -207,6 +254,38 @@ def masked_sharpness(color_path: str, mask, pad: int = BLUR_MASK_PAD_PX,
     return float(object_pixels.var()) if object_pixels.size else float(lap.var())
 
 
+def eligible_frames(raw_n_all: np.ndarray) -> np.ndarray:
+    """
+    Indices of frames that pass the visibility/occlusion gate: mask at least
+    CLOSEST_MASK_FRACTION of the recording's reference "largest visible" size
+    (the MASK_SIZE_PERCENTILE percentile of raw mask pixel counts — see the
+    constant's comment for why a percentile and not the literal max).
+
+    Empty if no frame has a mask at all.
+    """
+    valid = raw_n_all > 0
+    if not valid.any():
+        return np.empty(0, dtype=np.int64)
+    reference_size = np.percentile(raw_n_all[valid], MASK_SIZE_PERCENTILE)
+    return np.where(raw_n_all >= CLOSEST_MASK_FRACTION * reference_size)[0]
+
+
+def frames_needing_depth(raw_n_all: np.ndarray) -> np.ndarray:
+    """
+    (N,) bool mask of the only frames whose depth is ever read: the eligible
+    ones (mean depth ranks them) plus the largest-mask frame, which
+    select_closest_frame falls back to and whose depth is still reported.
+
+    Everything else is skipped during the depth pass — decoding all 810 frames
+    of a 15 GB depth array to use five of them is pure waste.
+    """
+    needed = np.zeros(len(raw_n_all), dtype=bool)
+    needed[eligible_frames(raw_n_all)] = True
+    if len(raw_n_all):
+        needed[int(np.argmax(raw_n_all))] = True
+    return needed
+
+
 def select_closest_frame(raw_n_all: np.ndarray, mean_depths: np.ndarray, masks, rec_dir: str, color_dir: str):
     """
     Among frames whose mask is at least CLOSEST_MASK_FRACTION of the
@@ -220,14 +299,11 @@ def select_closest_frame(raw_n_all: np.ndarray, mean_depths: np.ndarray, masks, 
     Falls back to the frame with the largest mask if no eligible frame has
     valid depth, or if no frame has a mask at all.
     """
-    valid = raw_n_all > 0
-    if not valid.any():
+    candidates = eligible_frames(raw_n_all)
+    if len(candidates) == 0:
         return int(np.argmax(raw_n_all))
 
-    reference_size = np.percentile(raw_n_all[valid], MASK_SIZE_PERCENTILE)
-    threshold = CLOSEST_MASK_FRACTION * reference_size
-
-    eligible = np.where((raw_n_all >= threshold) & np.isfinite(mean_depths))[0]
+    eligible = candidates[np.isfinite(mean_depths[candidates])]
     if len(eligible) == 0:
         # No candidate has usable depth: just take the largest mask.
         return int(np.argmax(raw_n_all))
@@ -257,12 +333,12 @@ def process_recording(rec_dir: str) -> None:
     if raw.ndim == 0:
         masks_dict = raw.item()  # old format: 0-d array wrapping {cam: (N,H,W)}
     else:
-        # new format: (N,) array of per-frame {cam: (H,W)} dicts → {cam: (N,H,W)}
+        # new format: (N,) array of per-frame {cam: (H,W)} dicts → {cam: (N,) of (H,W)}
         masks_dict = {}
         for frame_dict in raw:
             for cam, mask in frame_dict.items():
                 masks_dict.setdefault(cam, []).append(mask)
-        masks_dict = {cam: np.array(frames, dtype=object) for cam, frames in masks_dict.items()}
+        masks_dict = {cam: as_frame_array(frames) for cam, frames in masks_dict.items()}
 
     out_dir = os.path.join(rec_dir, OUTPUT_SUBDIR)
     os.makedirs(out_dir, exist_ok=True)
@@ -278,12 +354,12 @@ def process_recording(rec_dir: str) -> None:
         raw_n_all = np.array([0 if m is None else int((m > 0).sum()) for m in masks], dtype=np.int64)
 
         depth_path = os.path.join(rec_dir, depth_rel)
+        reader = None
         if not os.path.exists(depth_path):
             print(f"  [warn] depth file not found, falling back to largest mask: {depth_path}")
-            depth_all = None
             mean_depths = np.full(len(masks), np.inf, dtype=np.float64)
         else:
-            depth_all = np.load(depth_path, allow_pickle=True)
+            reader = open_depth_reader(depth_path)
             if scale_rel is not None:
                 scale_path = os.path.join(rec_dir, scale_rel)
                 depth_scales = (
@@ -292,28 +368,36 @@ def process_recording(rec_dir: str) -> None:
                 )
             else:
                 depth_scales = None  # orbbec: handled as mm in depth_to_meters
-            mean_depths = compute_mean_depths(masks, depth_all, depth_scales)
+            mean_depths = compute_mean_depths(
+                reader, masks, depth_scales, frames_needing_depth(raw_n_all)
+            )
 
-        best_idx = select_closest_frame(raw_n_all, mean_depths, masks, rec_dir, color_dir)
-        depth_m = mean_depths[best_idx]
+        try:
+            best_idx = select_closest_frame(raw_n_all, mean_depths, masks, rec_dir, color_dir)
+            depth_m = mean_depths[best_idx]
 
-        summary[cam_key] = {
-            "frame_idx": best_idx,
-            "mask_n": int(raw_n_all[best_idx]),
-            "depth_m": float(depth_m) if np.isfinite(depth_m) else None,
-        }
+            summary[cam_key] = {
+                "frame_idx": best_idx,
+                "mask_n": int(raw_n_all[best_idx]),
+                "depth_m": float(depth_m) if np.isfinite(depth_m) else None,
+            }
 
-        # --- color image ---
-        color_path = os.path.join(rec_dir, color_dir, f"{best_idx:05d}.png")
-        if os.path.exists(color_path):
-            color_img = cv2.imread(color_path, cv2.IMREAD_UNCHANGED)
-            cv2.imwrite(os.path.join(out_dir, f"{cam_key}_color.png"), color_img)
-        else:
-            print(f"  [warn] color image not found: {color_path}")
+            # --- color image ---
+            color_path = os.path.join(rec_dir, color_dir, f"{best_idx:05d}.png")
+            if os.path.exists(color_path):
+                color_img = cv2.imread(color_path, cv2.IMREAD_UNCHANGED)
+                cv2.imwrite(os.path.join(out_dir, f"{cam_key}_color.png"), color_img)
+            else:
+                print(f"  [warn] color image not found: {color_path}")
 
-        # --- depth ---
-        if depth_all is not None:
-            np.save(os.path.join(out_dir, f"{cam_key}_depth.npy"), depth_all[best_idx])
+            # --- depth ---
+            # The pass above remembered where each frame starts, so re-reading the
+            # chosen one seeks straight to it instead of walking the file again.
+            if reader is not None:
+                np.save(os.path.join(out_dir, f"{cam_key}_depth.npy"), reader.frame(best_idx))
+        finally:
+            if reader is not None:
+                reader.close()
 
         # --- mask ---
         mask = masks[best_idx]

@@ -15,6 +15,7 @@ import sys
 import numpy as np
 from omegaconf import OmegaConf
 
+from perception.threed.frame_stream import open_frame_reader
 from perception.threed.sam3d_pose_estimator import SAM3DPoseEstimator
 from perception.threed.sam3d_utils import (
     cam_dir_prefix, depth_scale_for, find_extracted_dirs,
@@ -83,8 +84,13 @@ for base_dir in find_extracted_dirs(DATA_ROOT):
             continue
         mask = (mask_raw > 0)
 
-        depth_all = np.load(depth_path, allow_pickle=True)
-        result = sam3d.update(color=rgb, mask=mask, depth=depth_all[frame_idx], depth_scale=depth_scale)
+        # Read just this one frame instead of loading the array: object-dtype depth
+        # keys are a pickle of per-pixel Python floats (~15 GB for orbbec), which
+        # takes tens of GB of PyObjects to unpickle. See frame_stream.
+        with open_frame_reader(depth_path) as reader:
+            depth = reader.frame(frame_idx)
+
+        result = sam3d.update(color=rgb, mask=mask, depth=depth, depth_scale=depth_scale)
 
         if result.mesh is None:
             print(f"[warn] {base_dir} [{cam}]: no mesh returned")
