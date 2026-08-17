@@ -4,9 +4,11 @@ import queue
 import signal
 import sys
 import threading
+import zipfile
 from anyio import Path
 import cv2
 import numpy as np
+from numpy.lib import format as npy_format
 from omegaconf import OmegaConf
 from scipy.spatial.transform import Rotation as R
 import time
@@ -1915,6 +1917,52 @@ class RobotInteractiveController:
             print(instruction)
         print("=" * 60 + "\n")
 
+    def _merge_recording_chunks(
+        self, chunk_paths: List[str], final_filename: str, metadata: dict
+    ) -> None:
+        """Merge chunked recording .npz files into a single final .npz.
+
+        Reads and concatenates one array key at a time across all chunks —
+        rather than loading every key's full-session array simultaneously —
+        so peak memory during merge stays bounded to one key's worth of
+        data. Chunks are left untouched on disk unless the merge fully
+        succeeds, so a failed/interrupted merge can simply be retried.
+        """
+        tmp_filename = final_filename[: -len(".npz")] + ".merge.tmp.npz"
+        with np.load(chunk_paths[0], allow_pickle=True) as first_chunk:
+            keys = list(first_chunk.files)
+
+        try:
+            with zipfile.ZipFile(
+                tmp_filename, mode="w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
+            ) as zf:
+                for key in keys:
+                    parts = []
+                    for chunk_path in chunk_paths:
+                        with np.load(chunk_path, allow_pickle=True) as data:
+                            parts.append(data[key])
+                    merged = np.concatenate(parts, axis=0)
+                    del parts
+                    with zf.open(f"{key}.npy", mode="w", force_zip64=True) as fh:
+                        npy_format.write_array(fh, merged, allow_pickle=True)
+                    del merged
+
+                with zf.open("metadata.npy", mode="w", force_zip64=True) as fh:
+                    npy_format.write_array(fh, np.array(metadata, dtype=object), allow_pickle=True)
+            os.replace(tmp_filename, final_filename)
+        except BaseException:
+            try:
+                os.remove(tmp_filename)
+            except OSError:
+                pass
+            raise
+
+        for chunk_path in chunk_paths:
+            try:
+                os.remove(chunk_path)
+            except OSError:
+                pass
+
     def save_recordings(self, filename: Optional[str] = None):
         """Save recorded data to file."""
         if not self.enable_recording or not self.recordings:
@@ -1965,6 +2013,22 @@ class RobotInteractiveController:
                 os.makedirs(experiment_dir, exist_ok=True)
             filename = os.path.join(experiment_dir, filename)
 
+            # Per-frame keys mirror the lists declared in __init__'s
+            # self.recordings — everything except "metadata", which is a
+            # single dict built above, not one entry per frame.
+            frame_keys = [
+                k for k in [
+                    "threed_object", "timestamps", "robot_poses", "robot_joint_states",
+                    "gripper_widths", "digit_right_frames", "digit_left_frames",
+                    "orbbec_color_images", "orbbec_depth_data",
+                    "rsD435_color_images", "rsD405_color_images",
+                    "rsD435_depth_data", "rsD405_depth_data",
+                    "rsD435_depth_scale", "rsD405_depth_scale",
+                    "active_camera", "segmentation_masks", "segmentation_points",
+                ]
+                if k in self.recordings
+            ]
+
             # Image/depth fields legitimately mix None (frame not captured that
             # step, e.g. during force mode) with ndarrays of real frames. Left to
             # its own inference, np.savez raises "inhomogeneous shape" on that mix
@@ -1975,32 +2039,90 @@ class RobotInteractiveController:
                 "rsD435_color_images", "rsD435_depth_data",
                 "rsD405_color_images", "rsD405_depth_data",
             ] + [f"digit_{side}_frames" for side in self.digit_sensors]
-            to_save = dict(self.recordings)
-            for key in object_dtype_keys:
-                if key in to_save:
-                    to_save[key] = np.array(to_save[key], dtype=object)
 
-            # Save recordings. np.savez_compressed writes straight to its
-            # target path with no temp-file/atomic-rename step of its own, so
-            # any interruption mid-write (a second Ctrl+C, OOM kill, crash)
-            # leaves a truncated, corrupt .npz. Write to a temp file in the
-            # same directory (same filesystem, so the rename below is atomic)
-            # and only rename it into place once the write has fully landed.
-            # (Must still end in ".npz" — np.savez_compressed appends that
+            # Must still end in ".npz" — np.savez_compressed appends that
             # suffix itself when it's missing, e.g. "x.npz.tmp" would silently
-            # become "x.npz.tmp.npz" and break the os.replace below.)
+            # become "x.npz.tmp.npz" and break the os.replace calls below.
             assert filename.endswith(".npz")
-            tmp_filename = filename[: -len(".npz")] + ".tmp.npz"
-            try:
-                np.savez_compressed(tmp_filename, **to_save)
-                os.replace(tmp_filename, filename)
-            except BaseException:
+            n_frames = len(self.recordings.get("timestamps", []))
+            chunk_size = max(1, int(self.cfg.get("recording_chunk_size", 200)))
+            metadata = self.recordings["metadata"]
+
+            print(
+                f"Saving {n_frames} frames to {filename} — writing in chunks of "
+                f"{chunk_size} frames, then merging; do not force-kill, it is not stuck."
+            )
+            save_start = time.time()
+
+            if n_frames == 0:
+                # Nothing per-frame to chunk — write the metadata-only file directly.
+                tmp_filename = filename[: -len(".npz")] + ".tmp.npz"
                 try:
-                    os.remove(tmp_filename)
-                except OSError:
-                    pass
-                raise
-            print(f"Recordings saved to {filename}")
+                    np.savez_compressed(tmp_filename, metadata=np.array(metadata, dtype=object))
+                    os.replace(tmp_filename, filename)
+                except BaseException:
+                    try:
+                        os.remove(tmp_filename)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                # Write frames out in bounded-size chunks, freeing each chunk's
+                # data from self.recordings as soon as it's safely on disk.
+                # Holding the entire session's raw frames in memory at once (the
+                # old single-shot np.savez_compressed call) is what let a
+                # multi-thousand-frame session get killed mid-write with no
+                # chance for a Python-level except block to ever run, orphaning
+                # a truncated .tmp.npz. Each chunk still goes through its own
+                # temp-file/atomic-rename so a crash mid-chunk only costs that
+                # one chunk, not the whole session.
+                chunk_paths: List[str] = []
+                base = filename[: -len(".npz")]
+                n_chunks = -(-n_frames // chunk_size)  # ceil div
+                for chunk_idx in range(n_chunks):
+                    end = min(chunk_size, len(self.recordings["timestamps"]))
+                    chunk_to_save = {}
+                    for key in frame_keys:
+                        sl = self.recordings[key][:end]
+                        if key in object_dtype_keys:
+                            sl = np.array(sl, dtype=object)
+                        chunk_to_save[key] = sl
+
+                    chunk_path = f"{base}_chunk{chunk_idx:04d}.npz"
+                    tmp_chunk_path = chunk_path[: -len(".npz")] + ".tmp.npz"
+                    try:
+                        np.savez_compressed(tmp_chunk_path, **chunk_to_save)
+                        os.replace(tmp_chunk_path, chunk_path)
+                    except BaseException:
+                        try:
+                            os.remove(tmp_chunk_path)
+                        except OSError:
+                            pass
+                        raise
+                    chunk_paths.append(chunk_path)
+
+                    del chunk_to_save
+                    for key in frame_keys:
+                        del self.recordings[key][:end]
+
+                    print(
+                        f"  chunk {chunk_idx + 1}/{n_chunks} written "
+                        f"({end} frames, {time.time() - save_start:.1f}s elapsed)"
+                    )
+
+                # Merge chunks into the single final .npz that downstream
+                # tooling (e.g. discover_interactive_controller) expects, one
+                # array key at a time so peak memory during merge is bounded
+                # by one key's full-session size rather than every key's at
+                # once. Chunks are only deleted after the merged file's
+                # atomic rename succeeds — if the merge itself dies mid-way,
+                # every chunk is still intact on disk (self.recordings has
+                # already been drained by this point, so recovery means
+                # re-running _merge_recording_chunks directly against the
+                # surviving chunk_paths, not calling save_recordings again).
+                self._merge_recording_chunks(chunk_paths, filename, metadata)
+
+            print(f"Recordings saved to {filename} ({time.time() - save_start:.1f}s)")
             try:
                 if "force_logs" in self.recordings:
                     timestamp = time.strftime("%Y%m%d_%H%M%S")

@@ -200,6 +200,26 @@ class SparshForceEstimatorProcess:
             self._req_q.put(None)
             self._proc.join(timeout=5.0)
 
+        # Actively release the queues now instead of leaving them referenced
+        # (and therefore still registered with the multiprocessing
+        # resource_tracker) for the rest of the caller's shutdown sequence.
+        # Joining the process alone doesn't do this — the Queues' internal
+        # SemLocks only get unregistered when they're actually garbage
+        # collected, which won't happen while self._req_q/_res_q still hold
+        # references. A caller like the collection script's cleanup() can run
+        # a slow, memory-heavy save step after this returns; if something
+        # SIGKILLs the process during that window (nothing catches SIGKILL —
+        # not even this method), these are exactly the semaphores that show
+        # up as "leaked" even though the worker itself shut down cleanly.
+        for q in (self._req_q, self._res_q):
+            try:
+                q.close()
+                q.join_thread()
+            except Exception:
+                pass
+        self._req_q = None
+        self._res_q = None
+
     def __del__(self):
         try:
             self.close()
