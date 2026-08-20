@@ -40,7 +40,7 @@ from touch.virtual.model_based.vision2touch.depth_patch.object_renderer_utils im
     find_source_mesh, make_scaled_mesh_obj,
 )
 from touch.virtual.model_based.vision2touch.depth_patch.file_readers_utils import (
-    load_cam_to_robot, load_depth_inlier_thresh,
+    load_cam_to_robot, load_depth_inlier_thresh, load_extrinsics_override,
 )
 
 RENDER_CFG_PATH = os.environ.get(
@@ -169,7 +169,15 @@ def main():
 
     poses_by_key, n_frames = load_threed_object_poses(
         npy_path, pose_keys, camera_to_world=cam_to_robot,
+        extrinsics_override=load_extrinsics_override(cfg.pose.get("extrinsics_override", None)),
     )
+    if n_frames <= 0:
+        raise SystemExit(
+            f"No poses in {npy_path} for keys {pose_keys}. A 128-byte file here is the empty "
+            f"placeholder written before tracking: the mesh exists but the offline tracker has "
+            f"not been run for this recording. Run "
+            f"perception/threed/scripts/threed_foundationpose_track_object_offline.py on it first."
+        )
     # Same scoring mode the renderer uses, read from the same key — otherwise the
     # viewer's gate keeps a different set of frames than the ones on disk.
     score_mode = str(cfg.pose.get("score", SCORE_TRUNCATED))
@@ -187,6 +195,29 @@ def main():
                                       cfg.pose.get("max_rmse_trunc_m", None)),
         score=score_mode,
     )
+
+    min_fitness  = float(cfg.pose.min_fitness)
+    min_mask_iou = float(cfg.pose.get("min_mask_iou", DEFAULT_MIN_MASK_IOU))
+    # Count survivors up front. If every pose is gated out the render loop below
+    # publishes no frame and prints nothing, which is indistinguishable from a
+    # hang — so fail here instead, while the reason is still on screen.
+    n_pass = sum(
+        best_pose_by_rmse(
+            poses_by_key, pose_keys, t, min_fitness=min_fitness,
+            min_mask_iou=min_mask_iou, depth_inlier_thresh_m=depth_inlier_thresh_m,
+            score=score_mode,
+        )[1] is not None
+        for t in range(n_frames)
+    )
+    print(f"[viz] {n_pass}/{n_frames} poses pass the quality gates")
+    if n_pass == 0:
+        raise SystemExit(
+            f"Every pose was rejected (min_fitness={min_fitness}, min_mask_iou={min_mask_iou}, "
+            f"rmse_reject_percentile={cfg.pose.get('rmse_reject_percentile', None)}, "
+            f"max_pose_score_m={cfg.pose.get('max_pose_score_m', None)}) — nothing to render. "
+            f"Loosen the gates in {RENDER_CFG_PATH}."
+        )
+
     pca_scale, mesh_scale = first_pose_scale(poses_by_key, pose_keys)
 
     tmp = tempfile.NamedTemporaryFile(mode="wb", dir="/tmp", suffix="_scaled.obj", delete=False)
@@ -217,7 +248,6 @@ def main():
 
     print(f"[viz] pose score mode: {score_mode} (tau={depth_inlier_thresh_m:.4f} m)")
 
-    min_fitness = float(cfg.pose.min_fitness)
     n_sim_steps = int(cfg.simulation.n_sim_steps)
     save_every  = int(cfg.output.save_every)
 
@@ -229,13 +259,11 @@ def main():
             frame_idx = 0
             for traj_idx in range(n_traj):
                 t0 = time.time()
-                if n_frames <= 0:
-                    continue
                 rec_idx = traj_idx % n_frames
 
                 _, pos, quat, fitness, _ = best_pose_by_rmse(
                     poses_by_key, pose_keys, rec_idx, min_fitness=min_fitness,
-                    min_mask_iou=float(cfg.pose.get("min_mask_iou", DEFAULT_MIN_MASK_IOU)),
+                    min_mask_iou=min_mask_iou,
                     depth_inlier_thresh_m=depth_inlier_thresh_m,
                     score=score_mode,
                 )

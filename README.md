@@ -91,6 +91,8 @@ then
 
 ## Troubleshooting
 
+WANDB upgrade crashes sam3d dependencies, but is important when training D2T
+
 ### GUI windows not opening (X forwarding)
 
 Run `xhost +local:docker` on the host to allow the container to connect to the X server.

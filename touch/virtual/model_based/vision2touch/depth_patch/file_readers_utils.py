@@ -36,6 +36,34 @@ def recording_root_from_traj(traj_path: str) -> str:
     return root
 
 
+def load_extrinsics_override(spec) -> dict:
+    """Resolve a config ``{cam_key: path}`` mapping into ``{cam_key: 4x4}``.
+
+    Feeds ``load_threed_object_poses(..., extrinsics_override=...)``, which rebuilds
+    each robot-frame pose from the camera-frame one instead of trusting the
+    ``T_robot_from_cad`` that was baked in at tracking time. Falsy (``null``, ``{}``)
+    means no override — the stored poses are used exactly as before.
+
+    Raises rather than warning on a missing file: silently falling back would
+    render a whole dataset against the extrinsics the caller just said were wrong,
+    and nothing downstream would show it.
+    """
+    if not spec:
+        return {}
+    resolved = {}
+    for key, path in dict(spec).items():
+        if not path:
+            continue
+        if not os.path.isfile(str(path)):
+            raise FileNotFoundError(
+                f"extrinsics_override['{key}'] points at a missing file: {path}"
+            )
+        resolved[key] = load_cam_to_robot(str(path))
+        logging.info("Extrinsics override for '%s': %s\n%s",
+                     key, path, np.round(resolved[key], 6))
+    return resolved
+
+
 def load_cam_to_robot(path: str) -> np.ndarray:
     """Load a 4×4 camera-to-robot matrix from a .npy or .npz file."""
     ext = os.path.splitext(path)[1].lower()

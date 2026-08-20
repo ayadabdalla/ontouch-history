@@ -213,6 +213,15 @@ class SAM2OfflinePredictor:
 # ──────────────────────────────────────────────────────────────────────────────
 # Saving helpers
 # ──────────────────────────────────────────────────────────────────────────────
+def frame_masks(entry) -> dict:
+    """Read one element of a per-frame .npy as a dict.
+
+    Elements may be None (frame never written); a None entry means "nothing
+    recorded here", i.e. an empty dict — never a hard error.
+    """
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
 def save_masks_npy(masks: dict[int, np.ndarray], npy_dir: str, camera_name: str, n_frames: int):
     """Append/update this camera's masks in segmentation_masks.npy.
 
@@ -241,7 +250,7 @@ def save_masks_npy(masks: dict[int, np.ndarray], npy_dir: str, camera_name: str,
     if npy_path.exists():
         existing = np.load(npy_path, allow_pickle=True)
         if existing.ndim == 1 and len(existing) == n_frames:
-            frame_dicts = [dict(d) for d in existing]
+            frame_dicts = [frame_masks(d) for d in existing]
         else:
             print(f"Warning: existing {npy_path} has incompatible format/length — reinitializing.")
             frame_dicts = [{} for _ in range(n_frames)]
@@ -271,7 +280,7 @@ def save_points_npy(prompts: list[tuple[int, list[Point]]], npy_dir: str, camera
     if npy_path.exists():
         existing = np.load(npy_path, allow_pickle=True)
         if existing.ndim == 1 and len(existing) == n_frames:
-            frame_dicts = [dict(d) for d in existing]
+            frame_dicts = [frame_masks(d) for d in existing]
         else:
             print(f"Warning: existing {npy_path} has incompatible format/length — reinitializing.")
             frame_dicts = [{} for _ in range(n_frames)]

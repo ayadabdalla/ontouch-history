@@ -15,7 +15,7 @@ import sys
 import numpy as np
 from omegaconf import OmegaConf
 
-from perception.threed.frame_stream import open_frame_reader
+from core.frame_stream import open_frame_reader
 from perception.threed.sam3d_pose_estimator import SAM3DPoseEstimator
 from perception.threed.sam3d_utils import (
     cam_dir_prefix, depth_scale_for, find_extracted_dirs,

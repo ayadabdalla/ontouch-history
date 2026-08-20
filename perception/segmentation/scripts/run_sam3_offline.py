@@ -151,6 +151,20 @@ class SAM3OfflinePredictor:
 # ──────────────────────────────────────────────────────────────────────────────
 # Saving helpers
 # ──────────────────────────────────────────────────────────────────────────────
+def is_empty_mask(mask) -> bool:
+    """A missing mask and an all-zero mask both mean "nothing segmented here"."""
+    return mask is None or not np.any(mask)
+
+
+def frame_masks(entry) -> dict:
+    """Read one element of segmentation_masks.npy as a per-frame dict.
+
+    Elements may be None (frame never written, or a file cleared wholesale);
+    a None entry is semantically "nothing segmented here", i.e. an empty dict.
+    """
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
 def save_masks_npy(masks: dict[int, np.ndarray], npy_dir: str, camera_name: str, n_frames: int, empty_only: bool = False):
     """Append/update this camera's masks in segmentation_masks.npy.
 
@@ -179,7 +193,7 @@ def save_masks_npy(masks: dict[int, np.ndarray], npy_dir: str, camera_name: str,
     if npy_path.exists():
         existing = np.load(npy_path, allow_pickle=True)
         if existing.ndim == 1 and len(existing) == n_frames:
-            frame_dicts = [dict(d) for d in existing]
+            frame_dicts = [frame_masks(d) for d in existing]
         else:
             print(f"Warning: existing {npy_path} has incompatible format/length — reinitializing.")
             frame_dicts = [{} for _ in range(n_frames)]
@@ -344,7 +358,7 @@ def discover_recordings(cfg, overwrite=False) -> list[dict]:
                         if _npy.exists():
                             _data = np.load(_npy, allow_pickle=True)
                             cam_overwrite = any(
-                                d.get(cam.name) is None or int(np.asarray(d[cam.name]).sum()) == 0
+                                is_empty_mask(frame_masks(d).get(cam.name))
                                 for d in _data
                             )
                         else:
@@ -536,8 +550,7 @@ def run_single(
             accumulated_masks = {
                 fi: mask for fi, mask in accumulated_masks.items()
                 if fi >= len(existing)
-                or existing[fi].get(camera_name) is None
-                or int(np.asarray(existing[fi][camera_name]).sum()) == 0
+                or is_empty_mask(frame_masks(existing[fi]).get(camera_name))
             }
 
     save_masks(accumulated_masks, frame_paths, output_path)
@@ -568,7 +581,7 @@ def clear_existing_masks(runs: list[dict], camera_names: list[str] | None = None
                     print(f"Deleted: {npy_path}")
                 else:
                     data = np.load(npy_path, allow_pickle=True)
-                    frame_dicts = [dict(d) for d in data]
+                    frame_dicts = [frame_masks(d) for d in data]
                     for d in frame_dicts:
                         for cam in camera_names:
                             if cam in d:

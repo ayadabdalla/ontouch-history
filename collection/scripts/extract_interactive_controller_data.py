@@ -14,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 import glob
 from omegaconf import OmegaConf
 
+from core.frame_stream import UnsupportedFrameLayout, open_pickled_frame_stream
+
 logger = logging.getLogger(__name__)
 
 # Local file header (ZIP spec 4.3.7): signature + 26 bytes of fixed fields, then a
@@ -268,7 +270,26 @@ class StreamingArrayExporter:
     ImageExporter's worker cap — that cap only bounds the write side, not this one-shot
     decompression. This reads the same .npy payload sequentially in frame-sized chunks
     instead, so peak memory is a handful of frames, not the whole key.
+
+    Both on-disk layouts stream. Plain-dtype frames are fixed-width, so they're sliced
+    straight off the decompressed byte stream. Object-dtype frames can't be — the whole
+    key is a single pickle — but its elements are self-delimiting scalar opcodes, so
+    core.frame_stream walks them a frame at a time instead. That second path matters
+    more than the first: save_recordings() boxes per-frame keys as dtype=object
+    unconditionally (to tolerate the odd None frame) and numpy broadcasts the boxing
+    down to *per-pixel* objects, so unpickling a depth key whole costs tens of GB of
+    PyObjects — far worse than its 15 GB on disk.
     """
+
+    # Object-dtype elements have no single native dtype (a depth frame alternates between
+    # BININT1/BININT2 opcodes pixel by pixel), so the decoder needs one chosen up front.
+    # uint8 for keys written out as PNGs — the values are pixels, and it matches the
+    # .astype(np.uint8) ImageExporter already does on this dtype. float32 for raw arrays:
+    # that's what open_frame_reader hands its callers for these files today, so nothing
+    # downstream sees different values. It also makes the output a *plain* array, i.e.
+    # mmap-able and ~2x smaller than the ~9-bytes-per-element pickle it replaces.
+    _PICKLED_IMAGE_DTYPE = np.uint8
+    _PICKLED_ARRAY_DTYPE = np.float32
 
     def __init__(self, max_workers: Optional[int] = None, png_compression: int = 1):
         self.max_workers = max_workers or ImageExporter._DEFAULT_MAX_WORKERS
@@ -276,6 +297,13 @@ class StreamingArrayExporter:
 
     def export(self, zf: zipfile.ZipFile, member: str, shape: Tuple[int, ...],
                dtype: np.dtype, output_path: Path, key: str) -> None:
+        if dtype == np.dtype("O"):
+            self._export_pickled(zf, member, shape, output_path, key)
+        else:
+            self._export_plain(zf, member, shape, dtype, output_path, key)
+
+    def _export_plain(self, zf: zipfile.ZipFile, member: str, shape: Tuple[int, ...],
+                      dtype: np.dtype, output_path: Path, key: str) -> None:
         num_frames = shape[0]
         frame_shape = shape[1:]
         frame_nbytes = dtype.itemsize * int(np.prod(frame_shape))
@@ -290,30 +318,43 @@ class StreamingArrayExporter:
         finally:
             f.close()
 
+    def _export_pickled(self, zf: zipfile.ZipFile, member: str, shape: Tuple[int, ...],
+                        output_path: Path, key: str) -> None:
+        is_image_like = _is_image_like(key, shape)
+        out_dtype = self._PICKLED_IMAGE_DTYPE if is_image_like else self._PICKLED_ARRAY_DTYPE
+        # Raises UnsupportedFrameLayout before writing anything if the elements turn out
+        # not to be scalars (e.g. an array of per-frame dicts), so the caller can fall
+        # back to a full load without half an export left on disk.
+        with zf.open(member) as raw, open_pickled_frame_stream(
+                raw, shape, out_dtype=out_dtype, name=member) as reader:
+            if is_image_like:
+                self._pickled_to_png(reader, output_path, key)
+            else:
+                self._pickled_to_npy(reader, output_path, key)
+
     def _write_frame(self, img_path: Path, frame: np.ndarray, key: str) -> None:
         if key in _RGB_COLOR_KEYS and frame.ndim == 3 and frame.shape[2] == 3:
             frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
         cv2.imwrite(str(img_path), frame, [cv2.IMWRITE_PNG_COMPRESSION, self.png_compression])
 
-    def _stream_to_png(self, f, num_frames: int, frame_shape: Tuple[int, ...], dtype: np.dtype,
-                        frame_nbytes: int, output_path: Path, key: str) -> None:
+    # --- the two sinks, shared by both source layouts ------------------------
+
+    def _frames_to_png(self, frames, output_path: Path, key: str) -> None:
         # Reading is sequential (single deflate stream) regardless of worker count; the pool
         # only parallelizes PNG encode+write. Bound in-flight frames so a slow write side can't
         # let the reader race ahead and buffer the whole recording in memory again.
         max_inflight = self.max_workers * 2
         pending: deque = deque()
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            for i in range(num_frames):
-                buf = f.read(frame_nbytes)
-                frame = np.frombuffer(buf, dtype=dtype).reshape(frame_shape)
+            for i, frame in frames:
                 pending.append(pool.submit(self._write_frame, output_path / f"{i:05d}.png", frame, key))
                 if len(pending) >= max_inflight:
                     pending.popleft().result()
             while pending:
                 pending.popleft().result()
 
-    def _stream_to_npy(self, f, num_frames: int, frame_shape: Tuple[int, ...], dtype: np.dtype,
-                        frame_nbytes: int, output_path: Path, key: str) -> None:
+    def _frames_to_npy(self, blocks, num_frames: int, frame_shape: Tuple[int, ...],
+                       dtype: np.dtype, output_path: Path, key: str) -> None:
         # A plain sequential file write, not np.lib.format.open_memmap: an mmap'd write maps
         # pages into THIS process's address space, so touched pages count toward its RSS even
         # though they're just reclaimable page cache — on an 18GB depth array that alone showed
@@ -326,8 +367,37 @@ class StreamingArrayExporter:
         }
         with open(output_path / f"{key}.npy", "wb") as out:
             npy_format.write_array_header_1_0(out, header)
-            for _ in range(num_frames):
-                out.write(f.read(frame_nbytes))
+            for block in blocks:
+                out.write(block)
+
+    # --- plain dtype: fixed-width frames, sliced off the byte stream ---------
+
+    def _stream_to_png(self, f, num_frames: int, frame_shape: Tuple[int, ...], dtype: np.dtype,
+                        frame_nbytes: int, output_path: Path, key: str) -> None:
+        def frames():
+            for i in range(num_frames):
+                buf = f.read(frame_nbytes)
+                yield i, np.frombuffer(buf, dtype=dtype).reshape(frame_shape)
+
+        self._frames_to_png(frames(), output_path, key)
+
+    def _stream_to_npy(self, f, num_frames: int, frame_shape: Tuple[int, ...], dtype: np.dtype,
+                        frame_nbytes: int, output_path: Path, key: str) -> None:
+        blocks = (f.read(frame_nbytes) for _ in range(num_frames))
+        self._frames_to_npy(blocks, num_frames, frame_shape, dtype, output_path, key)
+
+    # --- object dtype: one pickle, walked a frame at a time ------------------
+
+    def _pickled_to_png(self, reader, output_path: Path, key: str) -> None:
+        self._frames_to_png(reader.iter_frames(), output_path, key)
+
+    def _pickled_to_npy(self, reader, output_path: Path, key: str) -> None:
+        # Writes a plain-dtype .npy, not the object array that came in — the boxing is
+        # exactly what made this key unreadable, and every consumer already goes through
+        # open_frame_reader (or mmap), both of which prefer the plain form.
+        blocks = (frame.tobytes() for _, frame in reader.iter_frames())
+        self._frames_to_npy(blocks, reader.num_frames, reader.frame_shape,
+                            reader.dtype, output_path, key)
 
 
 class NumericDataExporter(DataExporter):
@@ -850,17 +920,22 @@ class DataCollectionProcessor:
                 member = f"{key}.npy"
                 shape, dtype = _peek_npy_header(zf, member)
 
-                # Object-dtype keys (pickled, e.g. per-frame masks) and low-rank ones (poses,
-                # timestamps, scalars) are small here and can't be frame-sliced by byte offset
-                # anyway (object dtype is one pickle blob) — load those the normal way. Anything
-                # else with a leading frame axis (ndim>=3) streams straight from the zip member.
-                if dtype != np.dtype("O") and len(shape) >= 3:
+                # Anything with a leading frame axis (ndim>=3) streams straight from the zip
+                # member, object dtype included. Low-rank keys (poses, timestamps, scalars)
+                # are small — load those the normal way.
+                if len(shape) >= 3:
                     logger.debug(f"  -> streaming export for {key}: shape={shape} dtype={dtype}")
-                    self.streaming_exporter.export(zf, member, shape, dtype, key_dir, key)
-                else:
-                    data = self.collection_set[key]
-                    exporter = self._get_exporter_for_data(data, key)
-                    exporter.export(data, key_dir, key)
+                    try:
+                        self.streaming_exporter.export(zf, member, shape, dtype, key_dir, key)
+                        continue
+                    except UnsupportedFrameLayout as e:
+                        # Object elements that aren't plain scalars — a per-frame dict or
+                        # ndarray needs a real unpickler. Raised before anything is written.
+                        logger.warning(f"{key}: not streamable ({e}); falling back to a full load.")
+
+                data = self.collection_set[key]
+                exporter = self._get_exporter_for_data(data, key)
+                exporter.export(data, key_dir, key)
     
     def _get_exporter_for_data(self, data: Any, key: str = "") -> DataExporter:
         """Determine appropriate exporter strategy based on data type and key name."""

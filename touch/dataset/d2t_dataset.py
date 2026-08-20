@@ -93,30 +93,35 @@ def _rotate_180_np(img: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.rot90(img, 2))
 
 
-def digit_contact_flags(
+def digit_contact_scores(
     digit_paths: List[str],
     bg_frame: int = 3,
-    threshold: float = CONTACT_THRESHOLD,
     window: int = CONTACT_WINDOW,
     img_size: Tuple[int, int] = (224, 224),
 ) -> np.ndarray:
-    """Per-frame contact flags read off the DIGIT signal itself.
+    """Per-frame contact score read off the DIGIT signal itself — no threshold.
 
     Offline port of the streaming detector in
     ``touch/force/sparsh/scripts/stream_normal_force.py``: each frame is background-
     subtracted, resized to the Sparsh input size, blurred and pushed into a rolling
-    window; the std-dev of the window mean rises above ``threshold`` once the gel
-    deforms. Returns a bool array aligned with ``digit_paths``.
+    window; the std-dev of the window mean rises once the gel deforms. Returns that
+    std-dev per frame, aligned with ``digit_paths``.
+
+    Split out from :func:`digit_contact_flags` because the score is the expensive
+    part (a full decode + resize of every frame) and does not depend on the
+    threshold at all. Anything sweeping the threshold — the extrinsics calibration
+    in ``touch/dataset/scripts/calibrate_extrinsics_from_first_contact.py`` — can
+    compute the score once and compare it against as many thresholds as it likes.
 
     ``bg_frame`` is 1-based (same convention as D2TDataset.bg_frame). The window
     starts empty rather than primed with no-contact frames — recordings begin
-    untouched, so the first frames read as no-contact either way.
+    untouched, so the first frames score low either way.
     """
     import cv2
 
-    flags = np.zeros(len(digit_paths), dtype=bool)
+    scores = np.zeros(len(digit_paths), dtype=np.float32)
     if not digit_paths:
-        return flags
+        return scores
 
     resize = get_resize_transform(img_size)
     bg_idx = min(max(int(bg_frame) - 1, 0), len(digit_paths) - 1)
@@ -128,8 +133,19 @@ def digit_contact_flags(
         fg = resize(load_sample(img, bg)).permute(1, 2, 0).numpy()
         fg = cv2.GaussianBlur(fg, (5, 5), 0)
         buf.append(fg)
-        flags[k] = float(np.mean(np.array(buf), axis=0).std()) > threshold
-    return flags
+        scores[k] = float(np.mean(np.array(buf), axis=0).std())
+    return scores
+
+
+def digit_contact_flags(
+    digit_paths: List[str],
+    bg_frame: int = 3,
+    threshold: float = CONTACT_THRESHOLD,
+    window: int = CONTACT_WINDOW,
+    img_size: Tuple[int, int] = (224, 224),
+) -> np.ndarray:
+    """Per-frame contact flags: :func:`digit_contact_scores` above ``threshold``."""
+    return digit_contact_scores(digit_paths, bg_frame, window, img_size) > threshold
 
 
 class D2TDataset(Dataset):

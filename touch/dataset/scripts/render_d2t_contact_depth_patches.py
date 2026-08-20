@@ -18,7 +18,7 @@ from touch.virtual.model_based.vision2touch.depth_patch.math_renderer_utils impo
 from touch.virtual.model_based.vision2touch.depth_patch.robot_renderer_utils import ensure_Tx7
 from touch.virtual.model_based.vision2touch.depth_patch.gripper_renderer_utils import load_gripper_width_series
 from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import DEFAULT_DEPTH_INLIER_THRESH_M, DEFAULT_MIN_MASK_IOU, SCORE_TRUNCATED, best_pose_by_rmse, first_pose_scale, load_threed_object_poses, reject_high_rmse_poses
-from touch.virtual.model_based.vision2touch.depth_patch.file_readers_utils import load_cam_to_robot, load_depth_inlier_thresh, recording_root_from_traj
+from touch.virtual.model_based.vision2touch.depth_patch.file_readers_utils import load_cam_to_robot, load_depth_inlier_thresh, load_extrinsics_override, recording_root_from_traj
 from touch.virtual.model_based.vision2touch.depth_patch.object_renderer_utils import find_source_mesh, make_scaled_mesh_obj
 from touch.virtual.model_based.vision2touch.depth_patch import DepthPatchRenderer
 from omegaconf import OmegaConf
@@ -51,6 +51,10 @@ def main():
         logging.warning("cam_to_robot set but file not found: %s", cam_to_robot_path)
     else:
         logging.info("No cam_to_robot path set; will use provided poses as is in world frame, if no T_robot_from_cad is found in threed_object.npy.")
+
+    # Corrected hand-eye calibration, substituted for the one baked into the
+    # tracked poses. Empty = render against whatever the tracker used.
+    extrinsics_override = load_extrinsics_override(cfg.pose.get("extrinsics_override", None))
 
     # ------------------------------------------------------------------
     # Walk data.root recursively to collect all recording dirs across all
@@ -106,6 +110,7 @@ def main():
         npy_path = os.path.join(threed_object_dir, "threed_object.npy")
         poses_by_key, n_tracker_frames = load_threed_object_poses(
             npy_path, pose_keys, camera_to_world=cam_to_robot,
+            extrinsics_override=extrinsics_override,
         )
         # Scoring mode. Explicit rather than inferred from the tracker that
         # wrote the poses: the stored `tracker` field is there to verify the

@@ -15,6 +15,7 @@ from perception.threed.io_utils import (
     get_cameras,
     get_color_dir,
     get_depth_dir,
+    get_depth_range,
     get_depth_scale,
     get_file_index,
     get_intrinsics,
@@ -350,6 +351,7 @@ def run_camera_pipeline(
 
     intrinsics  = get_intrinsics(cam_name, cfg)
     depth_scale = get_depth_scale(meta, cam_name, cfg)
+    depth_range_m = get_depth_range(cam_name, cfg)
     cam2robot   = get_cam2robot(meta, cam_name, cfg)
     depth_dir   = get_depth_dir(recording_dir, cam_name, cfg)
     use_color   = cfg.icp.get("method", "point_to_plane") == "colored_icp"
@@ -379,6 +381,7 @@ def run_camera_pipeline(
     print(f"    depth_dir   : {depth_dir}")
     print(f"    color_dir   : {color_dir if color_dir else 'N/A'}")
     print(f"    depth_scale : {depth_scale}")
+    print(f"    depth_range : {depth_range_m[0]:.3f}-{depth_range_m[1]:.3f} m")
     print(f"    cam2robot   : resolved")
     print(f"    intrinsics  : {intrinsics}")
 
@@ -471,7 +474,8 @@ def run_camera_pipeline(
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
         obs_pcd, centroid = depth_to_pcd(
-            depth, obs_mask, intrinsics, depth_scale, cfg.min_valid_points, rgb=rgb
+            depth, obs_mask, intrinsics, depth_scale, cfg.min_valid_points, rgb=rgb,
+            depth_range_m=depth_range_m,
         )
         if obs_pcd is None:
             continue
@@ -624,8 +628,9 @@ def run_pipeline(cfg):
         # Determine processing order so the reference camera runs first.
         ref_cam = cfg.get("pca_scale_ref_camera", "orbbec")
         ordered_cameras = (
-            [ref_cam] + [c for c in cameras if c != ref_cam]
-            if ref_cam in cameras else cameras
+            # [ref_cam] + [c for c in cameras if c != ref_cam]
+            [ref_cam]
+            # if ref_cam in cameras else cameras
         )
 
         # --- mesh (loaded once per recording, shared across cameras) ---

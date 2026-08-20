@@ -26,7 +26,7 @@ import cv2
 import numpy as np
 from omegaconf import OmegaConf
 
-from perception.threed.frame_stream import (
+from core.frame_stream import (
     ArrayFrameReader,
     UnsupportedFrameLayout,
     open_frame_reader,
@@ -146,11 +146,12 @@ def as_frame_array(frames: list) -> np.ndarray:
 def open_depth_reader(depth_path: str):
     """Frame-at-a-time reader over a recording's depth array.
 
-    Depth is read one frame at a time rather than loaded whole: the extractor
-    passes `dtype=object` keys through untouched, so orbbec's depth array is a
-    ~15 GB pickle of per-pixel Python floats that needs tens of GB of PyObjects
-    to unpickle. Only a layout frame_stream can't walk falls back to a full
-    load, and says so.
+    Depth is read one frame at a time rather than loaded whole: recordings
+    extracted before the extractor learned to transcode them pass `dtype=object`
+    keys through untouched, so orbbec's depth array is a ~15 GB pickle of
+    per-pixel Python floats that needs tens of GB of PyObjects to unpickle.
+    Re-extracted recordings are plain float32 and take the mmap path instead.
+    Only a layout frame_stream can't walk falls back to a full load, and says so.
     """
     try:
         return open_frame_reader(depth_path)
@@ -182,7 +183,7 @@ def compute_mean_depths(reader, masks, depth_scales, needed: np.ndarray) -> np.n
     Frames come off `reader` one at a time rather than from a fully-loaded
     array: a recording's depth is tens of GB and stored as an object-dtype
     pickle of per-pixel Python floats, so loading it whole is what has been
-    OOM-killing this script (see perception/threed/frame_stream.py). Only the
+    OOM-killing this script (see core/frame_stream.py). Only the
     frames flagged in `needed` are decoded — the rest are walked past without
     being materialized.
 
@@ -336,6 +337,8 @@ def process_recording(rec_dir: str) -> None:
         # new format: (N,) array of per-frame {cam: (H,W)} dicts → {cam: (N,) of (H,W)}
         masks_dict = {}
         for frame_dict in raw:
+            if frame_dict is None:
+                continue
             for cam, mask in frame_dict.items():
                 masks_dict.setdefault(cam, []).append(mask)
         masks_dict = {cam: as_frame_array(frames) for cam, frames in masks_dict.items()}

@@ -1,17 +1,20 @@
-"""Tests for perception.threed.frame_stream.
+"""Tests for core.frame_stream.
 
 The fixtures are written with np.save on object arrays, i.e. the exact layout
-the extractor leaves behind for `dtype=object` keys — decoding it correctly is
+`save_recordings()` produces for `dtype=object` keys — decoding it correctly is
 the whole point of the module, so nothing here stubs out the file format.
 """
+
+import io
 
 import numpy as np
 import pytest
 
-from perception.threed.frame_stream import (
+from core.frame_stream import (
     ArrayFrameReader,
     UnsupportedFrameLayout,
     open_frame_reader,
+    open_pickled_frame_stream,
     peek_npy_header,
 )
 
@@ -126,3 +129,90 @@ def test_peek_npy_header_does_not_load_data(tmp_path, rng):
     shape, dtype = peek_npy_header(tmp_path / "hdr.npy")
     assert shape == (4, 6, 8)
     assert dtype == np.dtype("O")
+
+
+# ── open_pickled_frame_stream: the forward-only variant ───────────────────────
+
+
+class _ForwardOnlyStream(io.RawIOBase):
+    """A stream that reads and tells but refuses to seek.
+
+    Stands in for zipfile.ZipExtFile's *behaviour* rather than its interface: it
+    can technically seek, but only by re-inflating from the member's start, so
+    the reader must not rely on it. Refusing outright turns a silent performance
+    cliff into a test failure.
+    """
+
+    def __init__(self, data: bytes):
+        self._buf = io.BytesIO(data)
+
+    def read(self, size=-1):
+        return self._buf.read(size)
+
+    def tell(self):
+        return self._buf.tell()
+
+    def seekable(self):
+        return False
+
+    def seek(self, *args):
+        raise OSError("stream is not seekable")
+
+
+def test_pickled_stream_decodes_without_seeking(tmp_path, rng):
+    """The whole point: no seek, including the rewind past the pickle preamble."""
+    src = rng.integers(0, 60000, (5, 9, 11))
+    path = _save_object_array(tmp_path / "stream.npy", src)
+    shape, dtype = peek_npy_header(path)
+    assert dtype == np.dtype("O")
+
+    with open_pickled_frame_stream(_ForwardOnlyStream(path.read_bytes()), shape) as reader:
+        assert reader.num_frames == 5
+        assert reader.frame_shape == (9, 11)
+        frames = dict(reader.iter_frames())
+
+    assert sorted(frames) == list(range(5))
+    for i, frame in frames.items():
+        assert np.array_equal(frame, src[i].astype(np.float32))
+
+
+def test_pickled_stream_honours_out_dtype(tmp_path, rng):
+    """Image keys decode straight to uint8 — the extractor writes them as PNGs."""
+    src = rng.integers(0, 256, (3, 4, 6, 3), dtype=np.uint8)
+    path = _save_object_array(tmp_path / "img.npy", src)
+    shape, _ = peek_npy_header(path)
+
+    with open_pickled_frame_stream(_ForwardOnlyStream(path.read_bytes()), shape,
+                                   out_dtype=np.uint8) as reader:
+        assert reader.dtype == np.uint8
+        frames = dict(reader.iter_frames())
+
+    for i, frame in frames.items():
+        assert frame.dtype == np.uint8
+        assert np.array_equal(frame, src[i])
+
+
+def test_pickled_stream_is_single_pass(tmp_path, rng):
+    src = rng.random((3, 4, 5))
+    path = _save_object_array(tmp_path / "once.npy", src)
+    shape, _ = peek_npy_header(path)
+
+    with open_pickled_frame_stream(_ForwardOnlyStream(path.read_bytes()), shape) as reader:
+        list(reader.iter_frames())
+        with pytest.raises(RuntimeError):
+            list(reader.iter_frames())
+
+
+def test_pickled_stream_rejects_non_scalar_elements(tmp_path, rng):
+    boxed = np.empty(4, dtype=object)
+    for i in range(4):
+        boxed[i] = rng.random((3, 3))
+    np.save(tmp_path / "ragged.npy", boxed)
+    data = (tmp_path / "ragged.npy").read_bytes()
+
+    with pytest.raises(UnsupportedFrameLayout):
+        open_pickled_frame_stream(_ForwardOnlyStream(data), (4,))
+    with pytest.raises(UnsupportedFrameLayout):
+        # A per-frame axis exists here, so the rejection has to come from the
+        # element opcode itself rather than from the shape check.
+        open_pickled_frame_stream(_ForwardOnlyStream(data), (2, 2))

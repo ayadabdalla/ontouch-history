@@ -75,17 +75,34 @@ def load_masks_npy(npy_path: Path, cam_name: str) -> "dict[int, np.ndarray]":
             if isinstance(d, dict) and d.get(cam_name) is not None}
 
 
+# Fallback valid-depth range in metres when the config carries none for a
+# camera.  The lower bound reproduces the historical `depth > 0` check; the
+# upper bound is open.
+DEFAULT_DEPTH_RANGE_M = (0.0, float("inf"))
+
+
 def depth_to_pcd(depth: np.ndarray, mask: np.ndarray,
                  intrinsics: dict, depth_scale: float, min_points: int,
-                 rgb: np.ndarray | None = None):
+                 rgb: np.ndarray | None = None,
+                 depth_range_m: "tuple[float, float]" = DEFAULT_DEPTH_RANGE_M):
     """Back-project masked depth to an Open3D PointCloud in camera frame.
+
+    depth_range_m is (min, max) in METRES — pixels whose metric depth falls
+    outside are dropped along with the mask.  Use get_depth_range() to read the
+    per-camera range from the tracking config.  The bounds are converted to raw
+    depth units here (rather than converting the whole frame to metres) so the
+    comparison stays in the source dtype.
 
     If rgb (H×W×3 uint8) is provided, attaches per-point colors [0,1].
     Returns (pcd, centroid) or (None, None) if too few valid points.
     """
     if mask.ndim == 3:
         mask = mask[..., 0]
-    valid = (mask > 0) & (depth > 0)
+
+    lo_m, hi_m = depth_range_m
+    lo_raw = float(lo_m) / depth_scale
+    hi_raw = float(hi_m) / depth_scale if np.isfinite(hi_m) else np.inf
+    valid = (mask > 0) & (depth > lo_raw) & (depth < hi_raw)
 
     vs, us = np.where(valid)
     if len(vs) < min_points:
@@ -217,6 +234,29 @@ def get_depth_scale(meta: dict, cam_name: str, cfg) -> float:
     raise ValueError(
         f"No depth_scale for camera '{cam_name}' in override, metadata, or fallback config."
     )
+
+
+def get_depth_range(cam_name: str, cfg) -> "tuple[float, float]":
+    """Return the (min, max) valid depth range in METRES for a camera.
+
+    Read from the `depth_range_m` mapping in the tracking config
+    (cam_name -> [min_m, max_m]); either bound may be null to leave that side
+    unbounded.  A camera absent from the mapping falls back to
+    DEFAULT_DEPTH_RANGE_M, i.e. the previous "any positive depth" behaviour.
+    """
+    ranges = _cfg_mapping(cfg, "depth_range_m")
+    entry = ranges.get(cam_name)
+    if entry is None:
+        return DEFAULT_DEPTH_RANGE_M
+
+    lo, hi = entry
+    lo = DEFAULT_DEPTH_RANGE_M[0] if lo is None else float(lo)
+    hi = DEFAULT_DEPTH_RANGE_M[1] if hi is None else float(hi)
+    if hi <= lo:
+        raise ValueError(
+            f"depth_range_m for camera '{cam_name}' is empty: max ({hi}) <= min ({lo})."
+        )
+    return lo, hi
 
 
 def get_intrinsics(cam_name: str, cfg) -> dict:

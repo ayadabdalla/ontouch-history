@@ -5,6 +5,7 @@ import trimesh
 from perception.threed.io_utils import (
     depth_to_pcd,
     get_depth_dir,
+    get_depth_range,
     get_depth_scale,
     get_file_index,
     get_intrinsics,
@@ -17,7 +18,9 @@ def _robust_pca_extent(points: np.ndarray, lo: float = 1.0, hi: float = 99.0) ->
     """Percentile spread along the largest PCA axis (robust to depth outliers)."""
     centered = points - points.mean(axis=0)
     _, _, Vt = np.linalg.svd(centered, full_matrices=False)
+
     proj = centered @ Vt[0]
+
     return float(np.percentile(proj, hi) - np.percentile(proj, lo))
 
 
@@ -34,6 +37,7 @@ def estimate_mesh_scale(
     """
     intrinsics  = get_intrinsics(cam_name, cfg)
     depth_scale = get_depth_scale(meta, cam_name, cfg)
+    depth_range_m = get_depth_range(cam_name, cfg)
     depth_dir   = get_depth_dir(recording_dir, cam_name, cfg)
     npy_path    = recording_dir / obj_cfg.get("masks_subdir", cfg.masks_subdir) \
                   / "segmentation_masks.npy"
@@ -77,15 +81,16 @@ def estimate_mesh_scale(
             mask = cv2.erode(mask.astype(np.uint8), np.ones((k, k), np.uint8))
         # Intrinsics dict uses fx/fy/cx/cy keys — same as depth_to_pcd expects.
         pcd, _ = depth_to_pcd(depth, mask, intrinsics, depth_scale,
-                              int(cfg.min_valid_points))
+                              int(cfg.min_valid_points),
+                              depth_range_m=depth_range_m)
         if pcd is None:
             continue
         # Require most masked pixels to carry valid depth. Dark objects can be
         # depth-invisible (e.g. grapes absorb the Orbbec IR pattern): the only
         # "valid" pixels are then boundary mixed pixels, whose extent is a
         # meaningless sliver.
-        if len(pcd.points) < 0.5 * (mask > 0).sum():
-            continue
+        # if len(pcd.points) <= (mask > 0).sum():
+        #     continue
         obs_extent = _robust_pca_extent(np.asarray(pcd.points))
         # Plausibility bound on the MEASURED object size: masks latched onto
         # background structure measure metres (kiwi_0 regression: two cameras

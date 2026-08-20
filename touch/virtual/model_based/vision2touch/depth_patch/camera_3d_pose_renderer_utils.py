@@ -143,11 +143,33 @@ def load_sam3d_object_poses(npy_path, cam_keys, camera_to_world: None):
 
     return poses_by_key, T
 
-def load_threed_object_poses(npy_path, cam_keys, camera_to_world):
+def load_threed_object_poses(npy_path, cam_keys, camera_to_world, extrinsics_override=None):
 
     """
     poses_by_key[key][t] = (p, q, fitness, meta_dict)
     T = max frames
+
+    ``extrinsics_override`` — ``{cam_key: 4x4 cam->robot}``. For a camera listed
+    there, the robot-frame pose is **rebuilt** as ``E_new @ pose_matrix`` and the
+    stored ``T_robot_from_cad`` is discarded.
+
+    That stored matrix is ``E_old @ T_cam_from_cad``, frozen at tracking time with
+    whatever hand-eye calibration was in the recording's metadata. Re-tracking a
+    recording to change ``E`` costs hours and changes the poses themselves, which
+    is the wrong knob: the camera-frame pose is what the tracker actually measured
+    and it is still right. So the substitution happens here, at load time, from
+    ``pose_matrix`` — the camera-frame pose every ObjectPoseInterface is
+    contractually required to return. Nothing is inverted and ``E_old`` is never
+    consulted, so the result cannot drift with how badly the old calibration was
+    wrong; the override is absolute, not a delta.
+
+    Poses stored in a legacy shape (no ObjectPoseResult, no ``T_robot_from_cad``)
+    are camera-frame already, so for those the override simply takes the place of
+    ``camera_to_world``.
+
+    Overridden poses carry ``extrinsics_overridden: True`` in their meta, and the
+    displacement the substitution caused is logged per camera — a correction that
+    moves nothing means the override matched what was already baked in.
     """
     poses_by_key = {k: [] for k in cam_keys}
     try:
@@ -157,19 +179,33 @@ def load_threed_object_poses(npy_path, cam_keys, camera_to_world):
         logging.warning("Failed to load reconstructor poses: %s", e)
         return poses_by_key, 0
 
+    overrides = {k: np.asarray(v, dtype=float) for k, v in (extrinsics_override or {}).items()}
+    for k, E in overrides.items():
+        if E.shape != (4, 4):
+            raise ValueError(f"extrinsics_override['{k}'] must be 4x4, got {E.shape}")
+    shifts = {k: [] for k in overrides}
+
     for i in range(n):
         entry = recon[i]
         for k in cam_keys:
             p = q = None
             fitness = float("nan")
             meta = {}
+            override = overrides.get(k)
+            to_robot = camera_to_world if override is None else override
             payload = entry.get(k, None) if isinstance(entry, dict) else None
             try:
                 # ObjectPoseResult from the online controller or _write_threed_object_poses
                 if _ObjectPoseResult is not None and isinstance(payload, _ObjectPoseResult):
                     T = payload.pose_matrix # object pose in camera frame
                     extras = payload.extras or {}
-                    if "T_robot_from_cad" in extras:
+                    if override is not None:
+                        stored = extras.get("T_robot_from_cad")
+                        T = override @ T  # rebuilt in robot frame, old extrinsics discarded
+                        if stored is not None:
+                            shifts[k].append(float(np.linalg.norm(
+                                np.asarray(stored)[:3, 3] - T[:3, 3])))
+                    elif "T_robot_from_cad" in extras:
                         T = extras["T_robot_from_cad"] # object pose in robot frame
                     elif camera_to_world is not None:
                         T = camera_to_world @ T
@@ -195,7 +231,13 @@ def load_threed_object_poses(npy_path, cam_keys, camera_to_world):
                             meta["mode_used"] = str(extras["mode_used"])
                         if "gate_ok" in extras:
                             meta["gate_ok"] = bool(extras["gate_ok"])
+                        # After the wholesale `meta = {...}` above, not before it.
+                        if override is not None:
+                            meta["extrinsics_overridden"] = True
 
+                # Legacy payloads below hold the camera-frame pose and no
+                # T_robot_from_cad, so an override is simply the transform that
+                # takes them to the robot frame — no discarding to do.
                 # expected: [T_4x4, {fitness:..., success:..., ...}]
                 elif isinstance(payload, (list, tuple)) and len(payload) == 2 and isinstance(payload[1], dict):
                     raw_pose, info = payload
@@ -204,7 +246,9 @@ def load_threed_object_poses(npy_path, cam_keys, camera_to_world):
                         fitness = float(info.get("fitness", float("nan")))
                     except Exception:
                         fitness = float("nan")
-                    p, q = parse_orbbec_pose(raw_pose, camera_to_world)
+                    p, q = parse_orbbec_pose(raw_pose, to_robot)
+                    if override is not None:
+                        meta["extrinsics_overridden"] = True
 
                 elif isinstance(payload, dict):
                     # allow {"T":..., "fitness":..., ...}
@@ -214,10 +258,14 @@ def load_threed_object_poses(npy_path, cam_keys, camera_to_world):
                             fitness = float(payload["fitness"])
                         except Exception:
                             fitness = float("nan")
-                    p, q = parse_orbbec_pose(payload, camera_to_world)
+                    p, q = parse_orbbec_pose(payload, to_robot)
+                    if override is not None:
+                        meta["extrinsics_overridden"] = True
 
                 elif payload is not None:
-                    p, q = parse_orbbec_pose(payload, camera_to_world)
+                    p, q = parse_orbbec_pose(payload, to_robot)
+                    if override is not None:
+                        meta["extrinsics_overridden"] = True
 
             except Exception as e:
                 logging.debug("Pose parse failed for key '%s' at frame %d: %s", k, i, e)
@@ -233,6 +281,18 @@ def load_threed_object_poses(npy_path, cam_keys, camera_to_world):
             diffs = [np.linalg.norm(valid[i][0] - valid[i-1][0]) for i in range(1, len(valid))]
             if np.max(diffs) < 1e-6:
                 logging.warning("Poses for '%s' appear constant (max Δpos < 1e-6).", k)
+    for k, moved in shifts.items():
+        if moved:
+            logging.info(
+                "Extrinsics override for '%s' moved %d pose(s) by median %.1f mm (max %.1f mm).",
+                k, len(moved), 1e3 * float(np.median(moved)), 1e3 * float(np.max(moved)),
+            )
+        elif k in cam_keys:
+            # Either the camera contributed no ObjectPoseResult pose, or none carried
+            # a stored T_robot_from_cad to compare against. Both mean the override was
+            # applied blind, which is fine but worth saying out loud.
+            logging.info("Extrinsics override for '%s' applied; no stored "
+                         "T_robot_from_cad to measure the shift against.", k)
     logging.info("Loaded recon keys: %s (frames %d)", list(poses_by_key.keys()), T)
     return poses_by_key, T
 
