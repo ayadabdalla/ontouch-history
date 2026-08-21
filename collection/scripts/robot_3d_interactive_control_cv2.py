@@ -2196,6 +2196,12 @@ class RobotInteractiveController:
                 rs_camera.stop_stream()
             except Exception:
                 pass
+    # Disconnect digit sensors
+        for digit in self.digit_sensors.values():
+            try:
+                digit.disconnect()
+            except Exception:
+                pass
 
         # Close OpenCV windows
         try:
@@ -2207,12 +2213,6 @@ class RobotInteractiveController:
         if self.enable_recording:
             self.save_recordings()
 
-        # Disconnect digit sensors
-        for digit in self.digit_sensors.values():
-            try:
-                digit.disconnect()
-            except Exception:
-                pass
         print("Cleanup complete")
 
 

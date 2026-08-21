@@ -88,10 +88,10 @@ class RealSenseCamera(CameraInterface):
             if not depth_frame or not color_frame:
                 return None, None, None
             depth_scale = depth_frame.get_units()
-            color_data = np.asanyarray(color_frame.get_data())
-            color_data = color_data[:, :, [2, 1, 0]]
+            color_data = np.asanyarray(color_frame.get_data()).copy()
+            color_data = color_data[:, :, [2, 1, 0]].copy()
             hole_filling = rs.hole_filling_filter()
-            depth_data = np.asanyarray(hole_filling.process(depth_frame).get_data())
+            depth_data = np.asanyarray(hole_filling.process(depth_frame).get_data()).copy()
             return color_data, depth_data, depth_scale
         except RuntimeError as e:
             print(f"RealSense frame capture failed: {e}")
