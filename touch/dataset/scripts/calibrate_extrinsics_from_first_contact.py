@@ -19,8 +19,7 @@ extrinsics:
 The object centre is the pose translation: both trackers register a mesh whose
 origin sits at its own centroid (``threed_icp_track_object_offline.load_mesh_as_pcd``
 centres the sampled cloud and adds the observation centroid back), and the
-renderer re-centres the same mesh on its vertex mean — the two differ by well
-under a millimetre on these meshes.
+renderer re-centres the same mesh on its vertex mean.
 
 The gripper centre is the midpoint of the two DIGIT cameras under MuJoCo forward
 kinematics of the recorded joint angles — the very frames the depth patches are
@@ -58,9 +57,6 @@ Config: ../cfg/calibrate_extrinsics_from_first_contact.yaml
 """
 from __future__ import annotations
 
-import glob
-import hashlib
-import json
 import logging
 import os
 from dataclasses import dataclass, field
@@ -70,7 +66,11 @@ import mujoco as mj
 import numpy as np
 from omegaconf import OmegaConf
 
-from touch.dataset.d2t_dataset import digit_contact_scores
+from touch.dataset.d2t_dataset import (
+    combine_contact_sides as combine_sides,
+    digit_contact_scores_cached,
+    first_contact_index,
+)
 from touch.virtual.model_based.vision2touch.depth_patch.camera_3d_pose_renderer_utils import (
     DEFAULT_DEPTH_INLIER_THRESH_M,
     DEFAULT_MIN_MASK_IOU,
@@ -147,71 +147,19 @@ def _instance_sort_key(name: str) -> Tuple[int, object]:
 # contact
 # --------------------------------------------------------------------------- #
 def contact_scores(recording_dir: str, side: str, cfg) -> np.ndarray:
-    """``digit_contact_scores`` for one side, memoised on disk.
+    """``digit_contact_scores`` for one side, memoised on disk (config adapter).
 
-    Decoding and background-subtracting a ~700-frame DIGIT stream costs tens of
-    seconds, and the point of this script is to re-run it while sweeping the
-    threshold. The score is threshold-free, so the cache is too and a whole sweep
-    costs one pass over the frames. The key covers every parameter that does change
-    the answer plus the frame count, so a re-extracted recording invalidates itself.
+    The cache lives in ``touch/dataset/d2t_dataset.py`` so the offline pose trackers
+    gate on exactly the same numbers this calibration is fitted against — same key,
+    same directory, so whichever runs first pays for the decode.
     """
-    paths = sorted(glob.glob(os.path.join(recording_dir, f"digit_{side}_frames", "*")))
-    if not paths:
-        return np.zeros(0, dtype=np.float32)
-
-    cache_dir = cfg.contact.get("cache_dir", None)
-    cache_file = None
-    if cache_dir:
-        key = json.dumps(
-            {
-                "dir": os.path.abspath(recording_dir),
-                "side": side,
-                "n": len(paths),
-                "window": int(cfg.contact.window),
-                "bg_frame": int(cfg.contact.bg_frame),
-            },
-            sort_keys=True,
-        )
-        os.makedirs(cache_dir, exist_ok=True)
-        cache_file = os.path.join(cache_dir, hashlib.sha1(key.encode()).hexdigest() + ".npy")
-        if os.path.isfile(cache_file):
-            return np.load(cache_file)
-
-    scores = digit_contact_scores(
-        paths,
+    return digit_contact_scores_cached(
+        recording_dir,
+        side,
         bg_frame=int(cfg.contact.bg_frame),
         window=int(cfg.contact.window),
+        cache_dir=cfg.contact.get("cache_dir", None),
     )
-    if cache_file:
-        np.save(cache_file, scores)
-    return scores
-
-
-def combine_sides(left: np.ndarray, right: np.ndarray, require: str) -> np.ndarray:
-    n = min(len(left), len(right))
-    left, right = left[:n], right[:n]
-    if require == "both":
-        return left & right
-    if require == "either":
-        return left | right
-    if require == "left":
-        return left
-    if require == "right":
-        return right
-    raise ValueError(f"contact.require must be both|either|left|right, got {require!r}")
-
-
-def first_contact_index(flags: np.ndarray, min_run: int) -> Optional[int]:
-    """First frame that begins ``min_run`` sustained contact frames.
-
-    ``min_run`` rejects a single-frame blip — the detector is a std-dev over a
-    rolling window and one bumped cable spikes it. A real grasp holds.
-    """
-    run = max(int(min_run), 1)
-    for i in range(len(flags) - run + 1):
-        if flags[i : i + run].all():
-            return i
-    return None
 
 
 # --------------------------------------------------------------------------- #

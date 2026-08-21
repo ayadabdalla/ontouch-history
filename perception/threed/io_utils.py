@@ -436,6 +436,11 @@ def write_threed_object_poses(rec_dir: Path, cameras: List[str], cfg) -> None:
         # from NPZs written before this was recorded — stays "unknown" rather
         # than defaulting to a guess, so an ablation cannot silently mislabel.
         tracker     = str(data["tracker"]) if "tracker" in data else "unknown"
+        # Grasp gating + rotation-delta constraint (ICP script).
+        grasped     = data["grasped"] if "grasped" in data else None
+        rot_delta   = data["rot_delta_deg"] if "rot_delta_deg" in data else None
+        rot_budget  = data["rot_budget_deg"] if "rot_budget_deg" in data else None
+        rot_clamped = data["rot_clamped"] if "rot_clamped" in data else None
         results = [
             ObjectPoseResult(
                 pose_matrix=poses[i],
@@ -450,6 +455,10 @@ def write_threed_object_poses(rec_dir: Path, cameras: List[str], cfg) -> None:
                     **( {"mask_iou": float(mask_iou[i])} if mask_iou is not None else {} ),
                     **( {"mode_used": str(mode_used[i])} if mode_used is not None else {} ),
                     **( {"gate_ok": bool(gate_ok[i])} if gate_ok is not None else {} ),
+                    **( {"grasped": bool(grasped[i])} if grasped is not None else {} ),
+                    **( {"rot_delta_deg": float(rot_delta[i])} if rot_delta is not None else {} ),
+                    **( {"rot_budget_deg": float(rot_budget[i])} if rot_budget is not None else {} ),
+                    **( {"rot_clamped": bool(rot_clamped[i])} if rot_clamped is not None else {} ),
                 },
             )
             for i in range(len(frame_idx))

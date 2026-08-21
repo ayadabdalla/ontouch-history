@@ -1,4 +1,6 @@
 from __future__ import annotations
+import hashlib
+import json
 import os
 from collections import deque
 from glob import glob
@@ -146,6 +148,84 @@ def digit_contact_flags(
 ) -> np.ndarray:
     """Per-frame contact flags: :func:`digit_contact_scores` above ``threshold``."""
     return digit_contact_scores(digit_paths, bg_frame, window, img_size) > threshold
+
+
+DIGIT_DIR_PATTERN = "digit_{side}_frames"
+
+
+def digit_contact_scores_cached(
+    recording_dir: str,
+    side: str,
+    bg_frame: int = 3,
+    window: int = CONTACT_WINDOW,
+    cache_dir: Optional[str] = None,
+    digit_dir_pattern: str = DIGIT_DIR_PATTERN,
+) -> np.ndarray:
+    """:func:`digit_contact_scores` for one side of an extracted recording, memoised.
+
+    Decoding and background-subtracting a ~700-frame DIGIT stream costs tens of
+    seconds, and several consumers want the same numbers: the extrinsics
+    calibration sweeps thresholds against them, and the offline pose trackers gate
+    their rotation constraint on them. The score is threshold-free, so the cache is
+    too — every consumer and every threshold shares one pass over the frames.
+
+    The key covers every parameter that changes the answer plus the frame count, so
+    a re-extracted recording invalidates itself. Returns an empty array when the
+    recording carries no frames for that side.
+    """
+    paths = sorted(glob(os.path.join(recording_dir, digit_dir_pattern.format(side=side), "*")))
+    if not paths:
+        return np.zeros(0, dtype=np.float32)
+
+    cache_file = None
+    if cache_dir:
+        key = json.dumps(
+            {
+                "dir": os.path.abspath(recording_dir),
+                "side": side,
+                "n": len(paths),
+                "window": int(window),
+                "bg_frame": int(bg_frame),
+            },
+            sort_keys=True,
+        )
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_file = os.path.join(cache_dir, hashlib.sha1(key.encode()).hexdigest() + ".npy")
+        if os.path.isfile(cache_file):
+            return np.load(cache_file)
+
+    scores = digit_contact_scores(paths, bg_frame=int(bg_frame), window=int(window))
+    if cache_file:
+        np.save(cache_file, scores)
+    return scores
+
+
+def combine_contact_sides(left: np.ndarray, right: np.ndarray, require: str) -> np.ndarray:
+    """Reduce the two per-side contact flag streams to one, truncated to the shorter."""
+    n = min(len(left), len(right))
+    left, right = left[:n], right[:n]
+    if require == "both":
+        return left & right
+    if require == "either":
+        return left | right
+    if require == "left":
+        return left
+    if require == "right":
+        return right
+    raise ValueError(f"contact require must be both|either|left|right, got {require!r}")
+
+
+def first_contact_index(flags: np.ndarray, min_run: int) -> Optional[int]:
+    """First frame that begins ``min_run`` sustained contact frames.
+
+    ``min_run`` rejects a single-frame blip — the detector is a std-dev over a
+    rolling window and one bumped cable spikes it. A real grasp holds.
+    """
+    run = max(int(min_run), 1)
+    for i in range(len(flags) - run + 1):
+        if flags[i : i + run].all():
+            return i
+    return None
 
 
 class D2TDataset(Dataset):
