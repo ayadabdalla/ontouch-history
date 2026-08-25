@@ -801,6 +801,28 @@ class DataVerifier:
         print(f"Success rate: {passed/total*100:.1f}%" if total > 0 else "N/A")
     """Main processor class using Template Method pattern."""
 
+def _summarize_depth_scale(val: Any) -> Any:
+    """One-line summary of a per-frame depth-scale key, for logging only.
+
+    The recorder allocates every camera's slots up front and appends one entry per frame
+    regardless of which cameras are actually present, so a camera absent from the session
+    (not in `metadata["cameras_used"]`) leaves an all-`None` object array behind. Guard that
+    case before doing anything ordered: `np.unique` sorts, and `None < None` is a TypeError.
+    Partial `None`s mean dropped frames on a camera that was present — report those too.
+    """
+    if not isinstance(val, np.ndarray):
+        return val
+    flat = np.asarray(val).ravel().tolist()
+    values = [v for v in flat if v is not None]
+    if not values:
+        return "all None (camera absent from this recording)"
+    uniq = sorted(set(values))
+    summary = float(uniq[0]) if len(uniq) == 1 else f"{len(uniq)} distinct, first={float(uniq[0])}"
+    if len(values) < len(flat):
+        summary = f"{summary} ({len(flat) - len(values)}/{len(flat)} frames None)"
+    return summary
+
+
 class DataCollectionProcessor:
     """Main processor class using Template Method pattern."""
     
@@ -862,8 +884,7 @@ class DataCollectionProcessor:
         for scale_key in ['rsD405_depth_scale', 'rsD435_depth_scale']:
             if scale_key in self.collection_set:
                 val = self.collection_set[scale_key]
-                summary = float(np.unique(val)[0]) if isinstance(val, np.ndarray) else val
-                logger.info(f"{scale_key}: {summary}")
+                logger.info(f"{scale_key}: {_summarize_depth_scale(val)}")
     
     def _display_images(self) -> None:
         """Display images using the ImageDisplayer."""
@@ -1032,7 +1053,7 @@ def main():
             processor.export_data()
             logger.info(f"Done: {file_name}")
         except Exception as e:
-            logger.error(f"Failed: {file_name}: {e}")
+            logger.error(f"Failed: {file_name}: {e}", exc_info=True)
             errors.append((file_name, e))
         finally:
             processor.close()

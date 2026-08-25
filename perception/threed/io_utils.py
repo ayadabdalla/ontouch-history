@@ -51,7 +51,7 @@ def get_file_index(p: Path) -> int:
 
 
 def load_image_folder(directory, extensions=(".png", ".jpg", ".tiff", ".tif")):
-    """Return depth frames from a directory.
+    """Return frames from a directory.
 
     If the directory contains exactly one .npy file, load it as an ndarray of
     shape (N, H, W).  Otherwise return a naturally-sorted list of image Paths.

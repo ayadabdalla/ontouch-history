@@ -723,8 +723,8 @@ def run_camera_pipeline(
     method_list: list[str] = []   # per-frame ICP variant actually used
     grasped_list: list[bool] = []      # was the rotation constraint active
     rot_delta_list: list[float] = []   # rotation change from the previous frame [deg]
-    rot_budget_list: list[float] = []  # budget in force, NaN when the frame was not constrained
-    rot_clamped_list: list[bool] = []  # no admissible candidate → projected onto the budget
+    rot_budget_list: list[float] = []  # budget value applied, NaN when unconstrained
+    rot_clamped_list: list[bool] = []  # list of booleans for the above budget, no admissible candidate from the ICP restarts output → projected onto the budget
     n_colored, n_fallback = 0, 0
     # scale_matrix: recording-wide, resolved by the caller.
     scale_matrix: np.ndarray = shared_scale_matrix
@@ -1040,15 +1040,13 @@ def run_pipeline(cfg):
 
         # Determine processing order so the reference camera runs first.
         ref_cam = cfg.get("pca_scale_ref_camera", "orbbec")
-        ordered_cameras = (
-            # [ref_cam] + [c for c in cameras if c != ref_cam]
-            [ref_cam]
+        ordered_cameras = ( 
+            [ref_cam] #+ [c for c in cameras if c != ref_cam]
             # if ref_cam in cameras else cameras
-        )
+        ) #TODO: currently using only the reference camera for mesh scale estimation
 
         # --- mesh (loaded once per recording, shared across cameras) ---
-        # Try the configured subdir (orbbec by default) then fall back to
-        # each camera in priority order.
+        # Try the ref cam then fall back to each camera in priority order if they are given.
         mesh_path  = find_mesh_path(rec_dir, ordered_cameras, cfg, obj_cfg)
         mesh_scale = resolve_mesh_scale(rec_dir, cfg)
 
@@ -1063,12 +1061,8 @@ def run_pipeline(cfg):
         print(f"  {len(cad_pcd.points)} sample points, "
               f"centroid (before centering): {np.round(cad_centroid, 4)}")
         # SAM3D meshes are not reliably metric — estimate the isotropic
-        # correction ONCE per recording from the reference camera's observation
-        # (any other camera as fallback), then use it for every camera.  Same
-        # ordered algorithm as the FoundationPose script: without it, a
-        # reference camera that is absent or fails the scale guards leaves each
-        # camera deriving its own scale, so one recording ends up with a
-        # different pca_scale_matrix per camera.
+        # correction ONCE per recording from the reference camera's observation,
+        # then use it for every camera, assuming that the scale obtained is the physically correct one.
         scale_mesh = trimesh.load(str(mesh_path), force="mesh")
         if mesh_scale != 1.0:
             scale_mesh.apply_scale(mesh_scale)
@@ -1084,7 +1078,7 @@ def run_pipeline(cfg):
             continue
         shared_scale_matrix = pca_scale * np.eye(3)
 
-        for cam_name in ordered_cameras:
+        for cam_name in ordered_cameras: #TODO: currently using only the reference camera for 6D pose estimation
             run_camera_pipeline(
                 rec_dir, cam_name, cad_pcd, cad_centroid, meta, cfg, obj_cfg,
                 shared_scale_matrix=shared_scale_matrix,

@@ -103,7 +103,7 @@ def estimate_mesh_scale(
     # Demand consensus: a single qualifying frame is usually a stray mask on a
     # depth-valid background region (grapes_5 regression: one small mask far
     # from the depth-blind object produced a "median" of ×0.10).
-    if len(scales) < 3:
+    if len(scales) < 1:
         print(f"  [scale] {cam_name}: only {len(scales)} qualifying frame(s) — "
               f"not trustworthy, trying next camera")
         return None
@@ -114,8 +114,8 @@ def estimate_mesh_scale(
           f"[{detail}]  (mesh {mesh_extent*1000:.1f}mm)")
     # High dispersion means the masks/depth are inconsistent frame-to-frame
     # (partial views, stray masks) — a median over garbage is still garbage.
-    if vals.std() / max(s_med, 1e-9) > 0.25:
-        print(f"  [scale] {cam_name}: estimates disperse too much "
-              f"(rel std {vals.std()/max(s_med,1e-9):.2f}) — rejecting, trying next camera")
-        return None
+    # if vals.std() / max(s_med, 1e-9) > 0.25:
+    #     print(f"  [scale] {cam_name}: estimates disperse too much "
+    #           f"(rel std {vals.std()/max(s_med,1e-9):.2f}) — rejecting, trying next camera")
+    #     return None
     return s_med

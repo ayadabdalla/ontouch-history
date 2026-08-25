@@ -73,6 +73,21 @@ frame with the highest distance-normalised mask coverage and saves the correspon
 color image, depth array, and mask to `threed_object/`. Skipped if `best_frames.json`
 already exists for a recording.
 
+*Frame window* — `frame_start` / `frame_end` (frame indices, end exclusive, `frame_end:
+null` for "to the end") confine the search to one stretch of the recording. Nothing in
+the rule below knows what the object is doing at a given point in a recording: it will
+pick a frame from the middle of a grasp, where the gripper hides half the object, if
+that frame is the closest one with a large enough mask. Naming the stretch where the
+object is presented to the camera is the direct way to say which frames are candidates
+at all. Frames outside the window have their mask size zeroed, which is exactly how a
+frame the segmenter found nothing in is already treated — so the reference "largest
+visible" size, the eligibility gate, the frames whose depth gets decoded, and the
+largest-mask fallback all narrow to the window, and the frame index written to
+`best_frames.json` stays an absolute index into the recording. The window applies to
+every recording under `data_root` and every camera, so it only means anything if they
+share a phase structure; a camera with no masked frame inside it is skipped with a
+warning rather than falling back to frame 0.
+
 *Scoring* — raw mask pixel count is proportional to 1/d² (perspective projection), so
 a frame where the object is close to the camera wins trivially even if the view is
 poor. This is corrected by weighting each frame's pixel count by the squared mean

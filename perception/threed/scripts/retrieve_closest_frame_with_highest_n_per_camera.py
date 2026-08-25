@@ -7,6 +7,10 @@ recording's largest visible size for that camera, shortlist the closest few
 to the camera and keep the least blurry of those. Save the corresponding
 color image, depth array, and mask to a per-recording output folder.
 
+The search can be confined to a window of frames (`frame_start` / `frame_end`
+in the config) — everything the selection derives, including the "largest
+visible" reference size, is then computed inside that window only.
+
 See README.md (Step 1 — Best-frame selection) for the selection rule and
 known assumptions.
 
@@ -38,6 +42,20 @@ cfg = OmegaConf.load(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT_CFG)
 DATA_ROOT = cfg.data_root
 OVERWRITE = bool(OmegaConf.select(cfg, "overwrite", default=False))
 OUTPUT_SUBDIR = "threed_object"
+
+# Frame window the selection is confined to: [FRAME_START, FRAME_END), in
+# frame indices, FRAME_END=None meaning "to the end of the recording". The
+# selection rule below has no notion of what the object is doing at a given
+# point in a recording — it will happily pick a frame from the middle of a
+# grasp, where the gripper occludes half the object, if that frame is the
+# closest one with a large enough mask. Naming the stretch of the recording
+# where the object is presented to the camera is the direct way to say which
+# frames are candidates at all. Applies to every recording under the data
+# root and every camera, so it is only meaningful when they share a phase
+# structure — check the window against a recording before running a batch.
+FRAME_START = int(OmegaConf.select(cfg, "frame_start", default=0))
+_FRAME_END = OmegaConf.select(cfg, "frame_end", default=None)
+FRAME_END = None if _FRAME_END is None else int(_FRAME_END)
 
 # A candidate frame's mask must be at least this fraction of the recording's
 # reference "largest visible" size (see MASK_SIZE_PERCENTILE below) to be
@@ -255,6 +273,31 @@ def masked_sharpness(color_path: str, mask, pad: int = BLUR_MASK_PAD_PX,
     return float(object_pixels.var()) if object_pixels.size else float(lap.var())
 
 
+def restrict_to_window(raw_n_all: np.ndarray) -> np.ndarray:
+    """
+    Zero the mask sizes of frames outside [FRAME_START, FRAME_END) so the rest
+    of the script never considers them.
+
+    Zeroed rather than sliced out because every array here is indexed
+    by absolute frame number — the masks, the depth reader, the
+    `{idx:05d}.png` color files, and the frame index written to
+    best_frames.json for SAM3D to re-read. A slice would renumber all of that.
+    Zero is already the "no mask on this frame" value the selection skips over,
+    so a windowed frame is indistinguishable from a frame the segmenter found
+    nothing in: the percentile reference size, the eligibility gate, the depth
+    decoding, and the largest-mask fallback all narrow to the window with no
+    further changes.
+    """
+    if FRAME_START <= 0 and FRAME_END is None:
+        return raw_n_all
+    start = max(FRAME_START, 0)
+    end = len(raw_n_all) if FRAME_END is None else min(FRAME_END, len(raw_n_all))
+    windowed = np.zeros_like(raw_n_all)
+    if start < end:
+        windowed[start:end] = raw_n_all[start:end]
+    return windowed
+
+
 def eligible_frames(raw_n_all: np.ndarray) -> np.ndarray:
     """
     Indices of frames that pass the visibility/occlusion gate: mask at least
@@ -355,6 +398,16 @@ def process_recording(rec_dir: str) -> None:
 
         masks = masks_dict[cam_key]  # (N, H, W) uint8
         raw_n_all = np.array([0 if m is None else int((m > 0).sum()) for m in masks], dtype=np.int64)
+        n_masked_total = int((raw_n_all > 0).sum())
+        raw_n_all = restrict_to_window(raw_n_all)
+        n_masked_window = int((raw_n_all > 0).sum())
+        if n_masked_window == 0:
+            print(f"  [skip] camera {cam_key}: no frame with a mask inside "
+                  f"frames [{FRAME_START}, {FRAME_END if FRAME_END is not None else len(masks)}) "
+                  f"({n_masked_total} masked frames in the recording)")
+            continue
+        if n_masked_window < n_masked_total:
+            print(f"  {cam_key}: window keeps {n_masked_window}/{n_masked_total} masked frames")
 
         depth_path = os.path.join(rec_dir, depth_rel)
         reader = None
