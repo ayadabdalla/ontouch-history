@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import cv2
@@ -339,19 +340,34 @@ def resolve_manual_reference(recording_dir: Path, cam_name: str, file_idx: int,
     print(f"\n    ==== manual reference alignment: {cam_name} frame {file_idx} ====")
     print(f"    CAD : {cad_path}")
     print(f"    OBS : {obs_path}")
-    print(f"    Rotate the CAD onto the observation, save it as "
+    print(f"    Move the CAD onto the observation -- translate as well as rotate, "
+          f"the translation is discarded -- but do not scale it. Save it as "
           f"'{manual.ALIGNED_NAME}' in that folder, then close CloudCompare.")
 
-    launched = False
+    binary = str(cfg_manual.get("binary", "CloudCompare"))
     if bool(cfg_manual.get("launch", True)):
-        launched = manual.launch_cloudcompare(
-            cad_path, obs_path,
-            binary=str(cfg_manual.get("binary", "CloudCompare")),
+        if manual.display_is_remote():
+            print(f"    DISPLAY={os.environ.get('DISPLAY', '')} is a forwarded X server — "
+                  f"rendering through Mesa/llvmpipe (see manual_alignment.external_tool_env).")
+        launch = manual.launch_cloudcompare(
+            cad_path, obs_path, binary=binary,
             timeout_s=cfg_manual.get("timeout_s", None),
+            force_software_gl=cfg_manual.get("software_gl", None),
         )
-        if not launched:
-            print(f"    [INFO] '{cfg_manual.get('binary', 'CloudCompare')}' not on PATH — "
-                  f"align the files above on another machine; waiting for them.")
+        if not launch.found:
+            print(f"    [INFO] '{binary}' not on PATH — align the files above on "
+                  f"another machine; waiting for them.")
+        elif launch.crashed and not aligned_path.exists():
+            # Without this the run drops straight into an unbounded wait for a
+            # file the viewer never got far enough to write, and looks hung.
+            raise RuntimeError(
+                f"{binary} exited with code {launch.returncode} after "
+                f"{launch.elapsed_s:.1f}s without writing {manual.ALIGNED_NAME}. "
+                f"Run it by hand on {cad_path} to see why; if the window opened "
+                f"but stayed black, that is the GLX vendor fallback described in "
+                f"manual_alignment.external_tool_env — set "
+                f"manual_reference.software_gl: true to force it."
+            )
 
     if not aligned_path.exists():
         if not manual.wait_for_aligned(aligned_path,
@@ -584,6 +600,16 @@ def run_icp(cad_pcd_centred: o3d.geometry.PointCloud,
         if fitness > 0.0 and rotation_delta_deg(rot_ref_R, T_ref[:3, :3]) <= rot_max_delta_deg:
             best_fitness, best_rmse, best_T = fitness, rmse, T_ref
         else:
+            # T_proj keeps the translation of the candidate whose rotation was
+            # just overwritten, and that is deliberate: `cad_pcd_centred` is
+            # centred, so rotating it about the origin does not move its
+            # centroid and the optimal translation is very nearly independent of
+            # the rotation. The winning candidate's is therefore the best
+            # translation estimate available, and re-fitting one at the clamped
+            # rotation measurably degrades it (tested: on a partial view of a
+            # featured surface it moved the pose 0.2 -> 1.5 mm off truth while
+            # raising fitness 0.554 -> 0.567, i.e. it scored the objective, not
+            # the pose).
             best_fitness, best_rmse = _evaluate(T_proj)
             best_T = T_proj
         rot_clamped = True
@@ -730,7 +756,7 @@ def run_camera_pipeline(
     scale_matrix: np.ndarray = shared_scale_matrix
     obs_extent:   float | None     = None  # PCA extent of this camera's observation [m]
     best_frames = load_best_frames(recording_dir)
-    _PCA_SCALE_FRAME = best_frames[cam_name]["frame_idx"] if cam_name in best_frames else int(cfg.get("pca_scale_frame", 5))  # first valid frame at or after this file index
+    _PCA_SCALE_FRAME = best_frames[cam_name]["frame_idx"] if cam_name in best_frames else int(OmegaConf.select(cfg, "mesh.pca_scale_frame", default=5))  # first valid frame at or after this file index
     prev_R_icp: np.ndarray | None = None   # rotation from previous frame for warm-start
     warm_start_min_fitness = float(cfg.get("warm_start_min_fitness", 0.3))
 
@@ -875,7 +901,7 @@ def run_camera_pipeline(
                     scale_matrix, mesh_path or get_mesh_path(recording_dir, cfg, obj_cfg),
                     manual_cfg,
                 )
-            except (ValueError, TimeoutError) as exc:
+            except (ValueError, TimeoutError, RuntimeError) as exc:
                 if str(manual_cfg.get("on_missing", "error")) != "skip":
                     raise
                 print(f"    [WARN] manual reference unavailable ({exc}); "
@@ -1000,16 +1026,16 @@ def run_camera_pipeline(
     grasped_arr = np.array(grasped_list, dtype=bool)
     if grasped_arr.any():
         deltas = np.array(rot_delta_list, dtype=float)
-        free, held = deltas[~grasped_arr], deltas[grasped_arr]
-        free, held = free[np.isfinite(free)], held[np.isfinite(held)]
+        free, grasped = deltas[~grasped_arr], deltas[grasped_arr]
+        free, grasped = free[np.isfinite(free)], grasped[np.isfinite(grasped)]
         n_constrained = int(np.sum(np.isfinite(rot_budget_list)))
         print(f"    Rotation constraint: {int(grasped_arr.sum())}/{len(grasped_arr)} frames "
               f"grasped, {n_constrained} constrained, {int(np.sum(rot_clamped_list))} clamped "
               f"({max_delta_deg:.1f}°/frame; {n_gap_skipped} left unconstrained by gaps "
               f"over {max_gap_frames} frames)")
-        if len(held):
-            print(f"    Frame-to-frame rotation: held median {np.median(held):.1f}° "
-                  f"max {held.max():.1f}°"
+        if len(grasped):
+            print(f"    Frame-to-frame rotation: grasped median {np.median(grasped):.1f}° "
+                  f"max {grasped.max():.1f}°"
                   + (f" | pre-grasp median {np.median(free):.1f}° max {free.max():.1f}°"
                      if len(free) else ""))
 
@@ -1039,7 +1065,7 @@ def run_pipeline(cfg):
         print(f"Cameras  : {cameras}")
 
         # Determine processing order so the reference camera runs first.
-        ref_cam = cfg.get("pca_scale_ref_camera", "orbbec")
+        ref_cam = OmegaConf.select(cfg, "mesh.pca_scale_ref_camera", default="orbbec")
         ordered_cameras = ( 
             [ref_cam] #+ [c for c in cameras if c != ref_cam]
             # if ref_cam in cameras else cameras

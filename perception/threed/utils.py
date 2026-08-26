@@ -24,6 +24,59 @@ def _robust_pca_extent(points: np.ndarray, lo: float = 1.0, hi: float = 99.0) ->
     return float(np.percentile(proj, hi) - np.percentile(proj, lo))
 
 
+def filter_observation_pcd(pcd, cfg, min_points: "int | None" = None):
+    """Compactness filtering for a masked depth cloud.
+
+    The same three passes the tracker runs on its observation before ICP:
+    statistical outlier removal, radius outlier removal, then keep only the
+    largest DBSCAN cluster. Returns None when a pass leaves too few points.
+
+    It exists because the scale estimator was measuring the RAW masked cloud
+    while the tracker measured a filtered one. A mask that has leaked off the
+    object along a contiguous path into the background stays compact in x/y but
+    runs metres deep, so the raw cloud measured 300mm where the object is 38mm
+    and the mesh->metric scale came out x9.30 instead of x1.20 (strawberry_6,
+    where all seven of the largest masks had leaked, so neither the extent bound
+    nor the median over candidates caught it). Both callers have to clean the
+    cloud the same way, or the scale describes a different object than the one
+    being tracked.
+    """
+    if pcd is None:
+        return None
+    min_points = int(cfg.min_valid_points if min_points is None else min_points)
+
+    sor_nn = cfg.get("outlier_nb_neighbors", 0)
+    if sor_nn and int(sor_nn) > 0:
+        pcd, _ = pcd.remove_statistical_outlier(
+            nb_neighbors=int(sor_nn),
+            std_ratio=float(cfg.get("outlier_std_ratio", 2.0)),
+        )
+        if len(pcd.points) < min_points:
+            return None
+
+    ror_pts = cfg.get("outlier_radius_nb_points", 0)
+    if ror_pts and int(ror_pts) > 0:
+        pcd, _ = pcd.remove_radius_outlier(
+            nb_points=int(ror_pts),
+            radius=float(cfg.get("outlier_radius_m", 0.01)),
+        )
+        if len(pcd.points) < min_points:
+            return None
+
+    eps = cfg.get("dbscan_eps_m", 0.0)
+    if eps and float(eps) > 0:
+        labels = np.array(pcd.cluster_dbscan(
+            eps=float(eps), min_points=int(cfg.get("dbscan_min_points", 10)),
+            print_progress=False,
+        ))
+        if labels.max() >= 0:   # at least one cluster found
+            largest = np.bincount(labels[labels >= 0]).argmax()
+            pcd = pcd.select_by_index(np.where(labels == largest)[0])
+            if len(pcd.points) < min_points:
+                return None
+    return pcd
+
+
 def estimate_mesh_scale(
     recording_dir: Path, cam_name: str, mesh: trimesh.Trimesh, meta: dict, cfg,
     obj_cfg, erosion_px: int = 3,
@@ -83,6 +136,11 @@ def estimate_mesh_scale(
         pcd, _ = depth_to_pcd(depth, mask, intrinsics, depth_scale,
                               int(cfg.min_valid_points),
                               depth_range_m=depth_range_m)
+        if pcd is None:
+            continue
+        # Measure the same cloud the tracker will align, not the raw mask: an
+        # unfiltered leak measures the background it ran onto.
+        pcd = filter_observation_pcd(pcd, cfg)
         if pcd is None:
             continue
         # Require most masked pixels to carry valid depth. Dark objects can be

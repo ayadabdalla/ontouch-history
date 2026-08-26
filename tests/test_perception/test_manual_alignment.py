@@ -13,6 +13,8 @@ o3d = pytest.importorskip("open3d")
 
 from perception.threed.manual_alignment import (
     ALIGNED_NAME,
+    LaunchResult,
+    display_is_remote,
     external_tool_env,
     CAD_NAME,
     load_manual_pose,
@@ -138,3 +140,58 @@ def test_launch_env_drops_opencvs_qt_plugin_paths(monkeypatch):
     assert "QT_QPA_FONTDIR" not in env
     assert env["QT_QPA_PLATFORM"] == "xcb"
     assert env["PATH"] == "/usr/bin"
+
+
+@pytest.mark.parametrize("display, remote", [
+    ("localhost:13.0", True),    # ssh -X hands out a TCP display on localhost
+    ("air-tower:13.0", True),
+    ("10.0.0.5:0", True),
+    (":0", False),
+    (":0.0", False),
+    ("unix:0", False),
+    ("", False),
+])
+def test_display_is_remote(display, remote):
+    assert display_is_remote(display) is remote
+
+
+def test_launch_env_forces_mesa_on_a_forwarded_display(monkeypatch):
+    """A forwarded display must not render through NVIDIA's GLX.
+
+    nvidia-container-toolkit points libGLX_indirect.so.0 at libGLX_nvidia, and
+    that is what libglvnd falls back to when it cannot read a vendor name off the
+    X server -- the case for every forwarded display. NVIDIA's GLX will not render
+    indirectly to a server it does not own, so CloudCompare's OpenGL 3.3 context
+    fails and the 3-D view comes up black with nothing on stdout.
+    """
+    monkeypatch.setenv("DISPLAY", "localhost:13.0")
+    monkeypatch.setenv("LIBGL_ALWAYS_INDIRECT", "1")   # would re-enter the same path
+
+    env = external_tool_env()
+    assert env["__GLX_VENDOR_LIBRARY_NAME"] == "mesa"
+    assert env["LIBGL_ALWAYS_SOFTWARE"] == "1"
+    assert env["GALLIUM_DRIVER"] == "llvmpipe"
+    assert "LIBGL_ALWAYS_INDIRECT" not in env
+
+
+def test_launch_env_keeps_the_gpu_on_a_local_display(monkeypatch):
+    """Locally glvnd resolves the vendor properly, so leave hardware GL alone."""
+    monkeypatch.setenv("DISPLAY", ":0")
+    env = external_tool_env()
+    assert "__GLX_VENDOR_LIBRARY_NAME" not in env
+    assert "LIBGL_ALWAYS_SOFTWARE" not in env
+
+
+@pytest.mark.parametrize("force, expect_mesa", [(True, True), (False, False)])
+def test_launch_env_software_gl_override(monkeypatch, force, expect_mesa):
+    """The config key decides regardless of what DISPLAY looks like."""
+    monkeypatch.setenv("DISPLAY", ":0" if force else "localhost:13.0")
+    env = external_tool_env(force_software_gl=force)
+    assert ("__GLX_VENDOR_LIBRARY_NAME" in env) is expect_mesa
+
+
+def test_launch_result_distinguishes_a_crash_from_a_clean_close():
+    """The caller waits forever on a missing file, so a dead viewer must be seen."""
+    assert LaunchResult(found=False).crashed is False
+    assert LaunchResult(found=True, returncode=0).crashed is False
+    assert LaunchResult(found=True, returncode=-6).crashed is True   # SIGABRT

@@ -13,9 +13,9 @@ Workflow
    samples, scale-corrected, centred) and ``obs.ply`` (the masked depth cloud,
    centred) -- both with colours, since colour is what makes a strawberry
    alignable by eye at all.
-2. CloudCompare opens on those two files. Rotate the CAD onto the observation by
-   dragging, then save the CAD entity as ``cad_aligned.ply`` in the same folder
-   and close the window.
+2. CloudCompare opens on those two files. Move the CAD onto the observation by
+   dragging -- translate as well as rotate, in whichever order -- then save the
+   CAD entity as ``cad_aligned.ply`` in the same folder and close the window.
 3. The rotation is recovered by comparing ``cad.ply`` to ``cad_aligned.ply``.
 
 Why recovery rather than reading a matrix out of the tool: PLY preserves vertex
@@ -25,10 +25,18 @@ matching, and nothing that depends on CloudCompare's console output or export
 format. Any tool that can rotate a cloud and save a PLY works the same way
 (MeshLab, Blender); CloudCompare is just the default.
 
-Translation is deliberately discarded. Both clouds are centred, the trackers take
-the object's position from the observation centroid, and CloudCompare may apply a
-global shift on load -- so only the rotation is read back, and only the rotation
-is ever stored.
+Translate freely: the recovery centres both clouds before fitting, so whatever
+translation you applied is dropped and the rotation comes back unchanged. Do it,
+rather than fighting the offset by rotating -- the two clouds do *not* start
+co-centred. ``cad.ply`` is sampled over the whole mesh surface while ``obs.ply``
+is a one-sided depth shell, so the observation's centroid sits roughly half an
+object radius toward the camera (~10 mm on a strawberry). Rotating to close that
+gap is how a translation error becomes a rotation error in the stored anchor.
+
+Only scale is forbidden, and ``recover_rotation`` rejects a scaled cloud rather
+than absorbing it. The trackers take the object's position from the observation
+centroid and ICP's own translation, so only the rotation is read back, and only
+the rotation is ever stored.
 """
 from __future__ import annotations
 
@@ -38,7 +46,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import numpy as np
 import open3d as o3d
@@ -70,38 +78,99 @@ def write_alignment_pair(out_dir: Path,
     return cad_path, obs_path
 
 
-def external_tool_env() -> dict:
-    """This process's environment with its Qt overrides removed.
+def display_is_remote(display: "str | None" = None) -> bool:
+    """True when ``DISPLAY`` names an X server reached over the network.
 
-    ``import cv2`` sets ``QT_QPA_PLATFORM_PLUGIN_PATH`` and ``QT_QPA_FONTDIR`` to
-    OpenCV's own bundled Qt5. A subprocess inherits them, so a system Qt
-    application loads OpenCV's plugins against a different Qt build and aborts
-    with "Could not load the Qt platform plugin xcb" before drawing anything.
-    Only variables pointing inside the virtualenv are dropped, so a deliberate
-    setting such as ``QT_QPA_PLATFORM=xcb`` still applies.
+    ``:0`` and ``unix:0`` are the local server behind ``/tmp/.X11-unix``; anything
+    with a host part -- including the ``localhost:13.0`` that ssh's X11 forwarding
+    hands out -- is a TCP connection to a server this machine does not own, and GL
+    on it has to travel as GLX protocol rather than to a local device.
+    """
+    disp = os.environ.get("DISPLAY", "") if display is None else display
+    host = disp.split(":", 1)[0]
+    return bool(host) and host != "unix"
+
+
+def external_tool_env(force_software_gl: "bool | None" = None) -> dict:
+    """This process's environment, fixed up for a system Qt/OpenGL application.
+
+    Two overrides, both of which otherwise show up as a window that never draws:
+
+    **Qt plugin path.** ``import cv2`` sets ``QT_QPA_PLATFORM_PLUGIN_PATH`` and
+    ``QT_QPA_FONTDIR`` to OpenCV's own bundled Qt5. A subprocess inherits them, so
+    a system Qt application loads OpenCV's plugins against a different Qt build
+    and aborts with "Could not load the Qt platform plugin xcb" before drawing
+    anything. Only variables pointing inside the virtualenv are dropped, so a
+    deliberate setting such as ``QT_QPA_PLATFORM=xcb`` still applies.
+
+    **GLX vendor.** ``nvidia-container-toolkit`` creates
+    ``libGLX_indirect.so.0 -> libGLX_nvidia.so.<ver>`` when the container starts.
+    That symlink is what libglvnd loads whenever it cannot get a vendor name out
+    of the X server, which is exactly the case for a forwarded display -- so every
+    GL call from a windowed app goes to NVIDIA's GLX, which does not implement
+    indirect rendering to a server it does not own. The context creation fails,
+    and CloudCompare (2.10+ needs an OpenGL 3.3 core context) comes up with a
+    black 3-D view and no error on stdout. Pointing glvnd at Mesa and asking for
+    llvmpipe renders in this container and ships finished frames over the wire,
+    which is both correct and fast enough for two clouds of a few thousand points.
+
+    ``force_software_gl=None`` applies that only on a remote display, so a local
+    run keeps the GPU. Pass True/False to decide it explicitly.
     """
     env = dict(os.environ)
     for key in [k for k in env if k.startswith("QT_")]:
         if "site-packages" in env[key]:
             env.pop(key)
+
+    if force_software_gl is None:
+        force_software_gl = display_is_remote(env.get("DISPLAY", ""))
+    if force_software_gl:
+        env["__GLX_VENDOR_LIBRARY_NAME"] = "mesa"
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        env["GALLIUM_DRIVER"] = "llvmpipe"
+        # Set by some ssh/X setups and fatal here: it asks glvnd for the very
+        # indirect path that resolves back to NVIDIA.
+        env.pop("LIBGL_ALWAYS_INDIRECT", None)
     return env
+
+
+class LaunchResult(NamedTuple):
+    """Outcome of the viewer subprocess.
+
+    ``found`` is False when the binary is not on PATH; ``returncode`` and
+    ``elapsed_s`` describe the run when it is. They are reported rather than
+    swallowed because a viewer that dies on startup and one the user closed after
+    saving are the same ``None`` to the caller otherwise -- and the caller's next
+    move is an unbounded wait for a file that will never arrive.
+    """
+    found: bool
+    returncode: "int | None" = None
+    elapsed_s: float = 0.0
+
+    @property
+    def crashed(self) -> bool:
+        return self.found and self.returncode is not None and self.returncode != 0
 
 
 def launch_cloudcompare(cad_path: Path, obs_path: Path,
                         binary: str = "CloudCompare",
-                        timeout_s: "float | None" = None) -> bool:
+                        timeout_s: "float | None" = None,
+                        force_software_gl: "bool | None" = None) -> LaunchResult:
     """Open both clouds in CloudCompare and block until the window closes.
 
-    Returns False when the binary is not on PATH, which is the normal case inside
-    the dev container -- the caller then falls back to waiting for the file, so
-    the alignment can be done on another machine over the shared drive.
+    ``found=False`` when the binary is not on PATH, which is the normal case
+    inside the dev container -- the caller then falls back to waiting for the
+    file, so the alignment can be done on another machine over the shared drive.
     """
     exe = shutil.which(binary)
     if exe is None:
-        return False
-    subprocess.run([exe, str(cad_path), str(obs_path)], timeout=timeout_s,
-                   check=False, env=external_tool_env())
-    return True
+        return LaunchResult(found=False)
+    started = time.monotonic()
+    proc = subprocess.run([exe, str(cad_path), str(obs_path)], timeout=timeout_s,
+                          check=False,
+                          env=external_tool_env(force_software_gl=force_software_gl))
+    return LaunchResult(found=True, returncode=proc.returncode,
+                        elapsed_s=time.monotonic() - started)
 
 
 def wait_for_aligned(aligned_path: Path, poll_s: float = 2.0,
@@ -159,8 +228,9 @@ def recover_rotation(cad_path: Path, aligned_path: Path,
     if abs(dst_size / src_size - 1.0) > 1e-3:
         raise ValueError(
             f"the aligned cloud is scaled by {dst_size / src_size:.4f}x. Rotate "
-            f"only -- the tracker takes the object's size from its own scale "
-            f"estimate, and a scaled anchor cannot be expressed as a rotation."
+            f"and translate only -- the tracker takes the object's size from its "
+            f"own scale estimate, and a scaled anchor cannot be expressed as a "
+            f"rotation."
         )
 
     U, _S, Vt = np.linalg.svd(src_c.T @ dst_c)
