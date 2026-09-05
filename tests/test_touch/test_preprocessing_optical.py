@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from touch.preprocessing.optical.background import BackgroundSubtraction
+from touch.preprocessing.optical.contact_contrast import ContactContrast
 from touch.preprocessing.optical.normalization import ChannelNormalization
 from touch.preprocessing.optical.deformation import DeformationMap
 
@@ -104,3 +105,63 @@ class TestDeformationMap:
         frame = np.array([[[131, 132, 128]]], dtype=np.uint8)
         result = DeformationMap().apply(frame)
         assert result[0, 0] == pytest.approx(5.0, abs=1e-4)
+
+
+class TestContactContrast:
+    def test_uint8_output_single_channel(self, rgb_frame):
+        proc = ContactContrast(background=rgb_frame)
+        result = proc.apply(rgb_frame)
+        assert result.ndim == 2
+        assert result.dtype == np.uint8
+        assert result.shape == rgb_frame.shape[:2]
+
+    def test_background_of_differing_size_is_resized(self, rgb_frame):
+        import cv2
+        small = cv2.resize(rgb_frame, (rgb_frame.shape[1] // 2, rgb_frame.shape[0] // 2))
+        result = ContactContrast(background=small).apply(rgb_frame)
+        assert result.shape == rgb_frame.shape[:2]
+
+    def test_diff_is_signed(self, rgb_frame):
+        """Indent and release must land on opposite sides of mid-grey, unlike absdiff."""
+        bg = np.full_like(rgb_frame, 128)
+        brighter = np.full_like(rgb_frame, 160)
+        darker = np.full_like(rgb_frame, 96)
+        proc = ContactContrast(background=bg, clahe_clip=0.0, gamma=1.0, normalize=False)
+        assert proc.signed_luma(brighter).mean() > 0
+        assert proc.signed_luma(darker).mean() < 0
+        assert proc.apply(brighter).mean() > 127
+        assert proc.apply(darker).mean() < 127
+
+    def test_float01_and_uint8_inputs_agree(self, rgb_frame):
+        bg = np.roll(rgb_frame, 1, axis=0)
+        u8 = ContactContrast(background=bg).apply(rgb_frame)
+        f32 = ContactContrast(background=bg.astype(np.float32) / 255.0).apply(
+            rgb_frame.astype(np.float32) / 255.0
+        )
+        assert np.abs(u8.astype(int) - f32.astype(int)).max() <= 1
+
+    def test_matches_dataset_viewer_pipeline(self):
+        """Bit-exact against the inline filter this class was extracted from."""
+        import cv2
+        rng = np.random.default_rng(0)
+        frame = rng.random((32, 48, 3), dtype=np.float32)
+        bg = rng.random((32, 48, 3), dtype=np.float32)
+
+        gray = (frame - bg) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        expected = (np.clip(gray * 0.5 + 0.5, 0, 1) * 255).round().astype(np.uint8)
+        expected = cv2.createCLAHE(clipLimit=24.0, tileGridSize=(4, 4)).apply(expected)
+        expected = cv2.normalize(expected, None, 0, 255, cv2.NORM_MINMAX)
+        lut = (np.power(np.arange(256) / 255.0, 0.5) * 255).astype(np.uint8)
+        expected = lut[expected]
+
+        assert np.array_equal(ContactContrast().apply(frame, background=bg), expected)
+
+    def test_no_background_returns_stretched_frame(self, rgb_frame):
+        result = ContactContrast().apply(rgb_frame)
+        assert result.shape == rgb_frame.shape[:2]
+        assert result.dtype == np.uint8
+
+    def test_colormap_output_is_bgr(self, rgb_frame):
+        result = ContactContrast(background=rgb_frame).apply_colormap(rgb_frame)
+        assert result.shape == (*rgb_frame.shape[:2], 3)
+        assert result.dtype == np.uint8

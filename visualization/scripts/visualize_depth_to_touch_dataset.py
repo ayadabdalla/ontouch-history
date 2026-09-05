@@ -9,7 +9,16 @@ cv2.namedWindow("Render (RGB)  |  Depth (Turbo)  |  Digit diff  |  Digit (signal
 
 # make sure this import matches where you saved the dataset class
 from touch.dataset.d2t_dataset import D2TDataset, _rotate_180_np
+from touch.preprocessing.optical import ContactContrast
 from pathlib import Path
+
+CONTACT_CONTRAST = ContactContrast()
+
+
+def _chw_to_hwc(x: torch.Tensor) -> np.ndarray:
+    """[C,H,W] float tensor in [0,1] -> [H,W,C] float32 array, as ContactContrast wants."""
+    return x.detach().cpu().permute(1, 2, 0).numpy().astype(np.float32)
+
 
 def tensor_to_bgr_depth(x: torch.Tensor) -> np.ndarray:
     """
@@ -100,26 +109,13 @@ def preprocess_display_data(ds: D2TDataset, sample_index: int):
     y_bg = meta.get("background")
 
     # 2) difference, 3) raw signal, 4) reference BG
-    # signed diff: no abs — map [-1,+1] -> [0,255] with 0-change = 127
-    if y_bg is not None:
-        _y_bg = y_bg
-        if y.shape[-2:] != _y_bg.shape[-2:]:
-            _y_bg = torch.from_numpy(
-                cv2.resize(_y_bg.permute(1, 2, 0).numpy(), (y.shape[2], y.shape[1]),
-                           interpolation=cv2.INTER_LINEAR)
-            ).permute(2, 0, 1)
-        signed = y - _y_bg.to(y.device, dtype=y.dtype)   # signed diff [3,H,W]
-    else:
-        signed = y
-    weights = torch.tensor([0.299, 0.587, 0.114], dtype=signed.dtype)
-    gray_signed = (signed * weights[:, None, None]).sum(dim=0)  # [H,W], range ~[-1,+1]
-    gray8 = ((gray_signed * 0.5 + 0.5).clamp(0, 1) * 255).round().to(torch.uint8).numpy()
-    clahe = cv2.createCLAHE(clipLimit=24.0, tileGridSize=(4, 4))
-    gray8 = clahe.apply(gray8)
-    # gamma < 1 brightens midtones; stretch to full range first
-    gray8 = cv2.normalize(gray8, None, 0, 255, cv2.NORM_MINMAX)
-    lut = (np.power(np.arange(256) / 255.0, 0.5) * 255).astype(np.uint8)
-    gray8 = lut[gray8]
+    # Signed diff + contrast stretch — shared with the live sensor view
+    # (touch/real/scripts/digit_contact_contrast_viewer.py) so both show the
+    # same thing. CHW tensors -> HWC float arrays; the filter is pure numpy.
+    gray8 = CONTACT_CONTRAST.apply(
+        _chw_to_hwc(y),
+        background=_chw_to_hwc(y_bg) if y_bg is not None else None,
+    )
     diff_bgr = cv2.cvtColor(gray8, cv2.COLOR_GRAY2BGR)    # 2nd (signed grayscale, bg=127)
     signal_bgr = tensor_to_bgr_rgb(y)                     # 3rd
     bg_bgr     = tensor_to_bgr_rgb(y_bg) if y_bg is not None else np.zeros_like(signal_bgr)  # 4th

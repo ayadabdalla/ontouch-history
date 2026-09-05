@@ -97,6 +97,7 @@ def _populate() -> None:
     _try_register("match.cotracker", lambda: __import__("perception.feature_matching.cotracker", fromlist=["CoTrackerMatcher"]).CoTrackerMatcher)
     # preprocessing (pure numpy — always available)
     _try_register("prep.bg_sub",     lambda: __import__("touch.preprocessing.optical.background", fromlist=["BackgroundSubtraction"]).BackgroundSubtraction)
+    _try_register("prep.contact",    lambda: __import__("touch.preprocessing.optical.contact_contrast", fromlist=["ContactContrast"]).ContactContrast)
     _try_register("prep.normalize",  lambda: __import__("touch.preprocessing.optical.normalization", fromlist=["ChannelNormalization"]).ChannelNormalization)
     _try_register("prep.deformation",lambda: __import__("touch.preprocessing.optical.deformation", fromlist=["DeformationMap"]).DeformationMap)
     _try_register("prep.force_cal",  lambda: __import__("touch.preprocessing.magnetic.force_calibration", fromlist=["ForceCalibration"]).ForceCalibration)
