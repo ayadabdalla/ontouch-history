@@ -37,22 +37,7 @@
 | 3D perception | SAM 3D Objects (object reconstruction from a single image), FoundationPose (6D pose tracking), ICP tracking, multi-view reconstruction |
 | Feature matching | RoMa and CoTracker |
 | Hardware | Orbbec and RealSense RGB-D cameras; Franka arm and gripper over XML-RPC |
-| Infrastructure | A pipeline that chains capture, segmentation, pose, and prediction steps, and a registry that builds any component by name |
-
-## Repository layout
-
-```
-core/            math primitives: transforms, geometry, point clouds, images
-touch/           tactile sensors, preprocessing, depth-to-touch, force
-hardware/        device drivers: cameras, robot, gripper
-perception/      segmentation, 3D pose and reconstruction, feature matching
-pipeline/        Stage and Pipeline engine with concrete stages
-collection/      data collection scripts
-evaluation/      experiment evaluation scripts
-config/          component registry
-visualization/   display utilities
-tests/           pytest suite mirroring the modules
-```
+| Pipeline | Chains capture, segmentation, pose, and prediction steps |
 
 ## Getting started
 
@@ -68,28 +53,7 @@ CUDA extensions are compiled for `TORCH_CUDA_ARCH_LIST="8.6;8.9"` (RTX 30xx/40xx
 
 Then open the repository in VS Code and choose **Reopen in Container**. Edit the `mounts` in `.devcontainer/devcontainer.json` to point at your dataset drives.
 
-## Usage
-
-Components are built by name from the registry:
-
-```python
-from config import registry
-
-camera = registry.build("camera.orbbec")
-sensor = registry.build("sensor.digit.remote", host="<digit-host>")
-segmenter = registry.build("seg.sam3", text_prompt="strawberry")
-```
-
-Robot scripts reach the Franka RPC server at `$ONTOUCH_ROBOT_URL` (default `http://localhost:9000/RPC2`).
-
-## Tests
-
-```bash
-pytest -m "not hardware and not slow"   # no devices, no model inference
-pytest                                  # everything
-```
-
-See [docs/troubleshooting.md](docs/troubleshooting.md) for known issues.
+Robot scripts reach the Franka RPC server at `$ONTOUCH_ROBOT_URL` (default `http://localhost:9000/RPC2`). See [docs/troubleshooting.md](docs/troubleshooting.md) for known issues.
 
 ## References
 

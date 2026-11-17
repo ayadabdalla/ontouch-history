@@ -35,3 +35,6 @@ wandb/
 
 # point cloud data
 *.pcd
+
+# README images
+!docs/*.png
