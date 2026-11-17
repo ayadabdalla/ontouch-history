@@ -5,7 +5,7 @@
 <p align="center">
   <img src="docs/digit_grasp.gif" width="420" alt="Grasping an egg: target object, RGB view of the robot, and the left and right DIGIT touch images">
   <img src="docs/cup_grasp.gif" width="420" alt="Grasping a patterned cup: target object, RGB view of the robot, and the left and right DIGIT touch images">
-  <br><em>Grasping an egg (left) and a patterned cup (right) with two DIGIT touch sensors: target object, RGB view, and left and right DIGIT images.</em>
+  <br><em>Left: an egg grasped by the force controller built on Sparsh, which regulates the grip from the DIGIT touch images. Right: a patterned cup grasped with the interactive 3D controller. Each panel shows the target object, the RGB view, and the left and right DIGIT images.</em>
 </p>
 
 <p align="center">
