@@ -9,9 +9,9 @@ its preview auto-refreshes), which works headless inside dev containers.
 --record DIR saves every unique frame to DIR as numbered JPEGs on exit.
 
 Usage:
-    python digit_zmq_viewer.py --host 172.29.5.22 --port 9100
-    python digit_zmq_viewer.py --host 172.29.5.22 --port 9100 --no-gui
-    python digit_zmq_viewer.py --host 172.29.5.22 --port 9100 --record /tmp/capture
+    python digit_zmq_viewer.py --host <digit-host> --port 9100
+    python digit_zmq_viewer.py --host <digit-host> --port 9100 --no-gui
+    python digit_zmq_viewer.py --host <digit-host> --port 9100 --record /tmp/capture
 """
 
 import argparse

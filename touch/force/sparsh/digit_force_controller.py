@@ -584,7 +584,7 @@ def main():
 
     sensors = [SparshInputBuilder(sensor=s) for s in digit_sensors]
 
-    robot = FrankaRPCClient("http://172.29.4.15:8079/RPC2")
+    robot = FrankaRPCClient()
     robot.call("set_guiding_mode", True)
 
     force_controller_parameters = {

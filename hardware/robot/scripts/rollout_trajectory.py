@@ -7,7 +7,7 @@ import time
 # Add parent directory to path to import clients
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../'))
-from hardware.robot.franka_rpc_client import FrankaRPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient, DEFAULT_ROBOT_URL
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -20,7 +20,7 @@ console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 
 
-ROBOT_URL = "http://10.42.0.175:9000/RPC2"
+ROBOT_URL = DEFAULT_ROBOT_URL
 
 def smooth_quaternions(quaternions, window_size=5):
     pad = window_size // 2

@@ -14,9 +14,9 @@ added to any mode. This avoids the old failure where cv2.imshow silently hung
 (or no window opened) on a machine with no display.
 
 Usage:
-    python digit_rpc_viewer.py --host 172.29.5.22 --port 9200
-    python digit_rpc_viewer.py --host 172.29.5.22 --port 9200 --no-gui
-    python digit_rpc_viewer.py --host 172.29.5.22 --port 9200 --save /tmp/digit_live.png
+    python digit_rpc_viewer.py --host <digit-host> --port 9200
+    python digit_rpc_viewer.py --host <digit-host> --port 9200 --no-gui
+    python digit_rpc_viewer.py --host <digit-host> --port 9200 --save /tmp/digit_live.png
 
 Press ESC or q to quit the window, or Ctrl-C in console mode.
 """

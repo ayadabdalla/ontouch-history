@@ -74,7 +74,7 @@ def main():
                    help="Stream frame rate (QVGA supports 60 and 30; default 60). Lower fps "
                         "halves the USB traffic — fewer packet drops under load "
                         "(only with --serial)")
-    p.add_argument("--robot-url",type=str,default="http://10.42.0.175:9000/RPC2",help="Franka RPC server URL",)
+    p.add_argument("--robot-url",type=str,default=os.environ.get("ONTOUCH_ROBOT_URL", "http://localhost:9000/RPC2"),help="Franka RPC server URL (default: $ONTOUCH_ROBOT_URL)",)
     p.add_argument("--log-dir",type=Path,default=Path("force_logs"),help="Directory for synchronized force CSV logs",)
     p.add_argument(
     "--fruit",

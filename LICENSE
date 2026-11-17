@@ -1,1 +1,49 @@
-Use of code, ideas, or data in this repository is not allowed without explicit permission from @ayadabdalla.
+OnTouch — All Rights Reserved
+
+Copyright (c) 2026 Abdullah Ayad (GitHub: @ayadabdalla). All rights reserved.
+
+This repository is publicly visible so that others can read it. It is not
+open source, and no license to use it is granted except as stated below.
+
+1. Covered material
+   "The Material" means everything in this repository, including source code,
+   configuration, data, documentation, images, and videos, including the
+   explainer video docs/geometric_force_explainer.mp4 and its GIF version
+   docs/geometric_force_explainer.gif, and the ideas,
+   definitions, and results they present, which belong to the author's
+   unpublished work "Geo-Force: A Theory of Force Sensing from Object
+   Geometry" (the "Geometric Force theory").
+
+2. What you may do
+   You may view and read the Material, and fork it on GitHub to the extent
+   GitHub's Terms of Service allow.
+
+3. What you may not do
+   Without the author's prior written permission, you may not:
+   a) publish the Material or any part of it, or results obtained with it,
+      in any paper, preprint, thesis, talk, poster, patent application, or
+      other publication or submission;
+   b) present the Geometric Force theory, or work derived from it, as your own
+      or publish it before the author does;
+   c) copy, redistribute, or re-host the Material outside GitHub;
+   d) use the code, in whole or in part, in your own projects, or create
+      derivative works from it;
+   e) use the Material to train machine-learning models;
+   f) use the Material for any commercial purpose.
+
+4. Citation
+   Once the author has published the Geometric Force theory, any discussion or
+   use of it that the author permits must cite that publication.
+
+5. Third-party components
+   Third-party software included in or referenced by this repository (for
+   example the digit-interface and pyorbbecsdk submodules, and the external
+   models and libraries the code depends on) remains under its own license.
+   This license does not apply to those components.
+
+6. No warranty
+   THE MATERIAL IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR
+   OTHER LIABILITY ARISING FROM THE MATERIAL OR ITS USE.
+
+Requests for permission: contact @ayadabdalla on GitHub.

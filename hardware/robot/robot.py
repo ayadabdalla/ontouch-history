@@ -1,3 +1,4 @@
+import os
 import sys
 import numpy as np
 from scipy.spatial.transform import Rotation as R
@@ -10,7 +11,7 @@ from core.transforms import rt2hom
 WORLD_to_ROBOTONE = rt2hom(np.eye(3), [0.45, -0.01, 0])
 WORLD_to_ROBOTTWO = rt2hom(np.diag([-1, -1, 1]), [0.6, 0.01, 0])
 FIXED_ROBOT_ORN = [0, np.pi, 0]
-ROBOT_IP = "192.168.104.1"
+ROBOT_IP = os.environ.get("ONTOUCH_FRANKA_IP", "")  # Franka control-box IP; set ONTOUCH_FRANKA_IP
 URDF_PATH = None
 HOME_POSE_JS = np.array([0, -np.pi / 4, 0, -3 * np.pi / 4, 0, np.pi / 2, np.pi / 4])  # joint space
 HOME_POSE_TQ = np.array([

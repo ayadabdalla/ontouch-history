@@ -14,7 +14,7 @@ Usage:
 import argparse
 from pathlib import Path
 
-from hardware.robot.franka_rpc_client import FrankaRPCClient
+from hardware.robot.franka_rpc_client import FrankaRPCClient, DEFAULT_ROBOT_URL
 from touch.force.sparsh.digit_inputs_builder import SparshInputBuilder
 from touch.force.sparsh.digit_force_controller import SparshForceController
 from touch.force.sparsh.digit_force_estimator import SparshForceEstimatorProcess
@@ -43,8 +43,8 @@ def main():
     p.add_argument("--combination", default="min",
                    choices=["min", "max", "average", "sum", "concat", "separate"],
                    help="How to merge outputs across sensors (default: min)")
-    p.add_argument("--robot-url", default="http://10.42.0.175:9000/RPC2",
-                   help="Robot RPC server URL (default: http://10.42.0.175:9000/RPC2)")
+    p.add_argument("--robot-url", default=DEFAULT_ROBOT_URL,
+                   help="Robot RPC server URL (default: $ONTOUCH_ROBOT_URL)")
     p.add_argument("--no-robot", action="store_true",
                    help="Disable robot/gripper control (observation only)")
     p.add_argument("--max-steps", type=int, default=None,

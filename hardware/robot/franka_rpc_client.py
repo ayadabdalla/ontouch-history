@@ -3,8 +3,8 @@ import xmlrpc.client
 
 # Default robot RPC endpoint. Override with ONTOUCH_ROBOT_URL so the same code runs
 # in-container / across machines without editing hardcoded IPs (e.g. in the dev
-# container set ONTOUCH_ROBOT_URL=http://10.42.0.175:9000/RPC2).
-DEFAULT_ROBOT_URL = os.environ.get("ONTOUCH_ROBOT_URL", "http://10.42.0.175:9000/RPC2")
+# container set ONTOUCH_ROBOT_URL=http://<robot-host>:9000/RPC2).
+DEFAULT_ROBOT_URL = os.environ.get("ONTOUCH_ROBOT_URL", "http://localhost:9000/RPC2")
 
 class FrankaRPCClient:
     def __init__(self, server_url=None):
@@ -33,7 +33,7 @@ class FrankaRPCClient:
             self.proxy._ServerProxy__close()
 
 if __name__ == "__main__":
-    robot = FrankaRPCClient("http://10.42.0.175:9000/RPC2")
+    robot = FrankaRPCClient()
     try:
         print(robot.call("get_pose_matrix"))
         print(robot.call("set_cartesian_position", {"position":[0.563, -0.0323, 0.2513],"orientation": [3.13, -0.0036, -0.0215]}))

@@ -5,7 +5,7 @@ tunnel on a public port. Run ON THE BASTION (the forward target is 127.0.0.1).
 
 Setup:
     # on the robot machine — reverse-tunnel the RPC server onto the bastion:
-    ssh -N -R 9001:10.42.0.175:9000 user@<bastion>
+    ssh -N -R 9001:<robot-host>:9000 user@<bastion>
 
     # on the bastion — re-expose the loopback tunnel endpoint on a public port:
     python3 bastion_proxy.py                       # 0.0.0.0:9002 -> 127.0.0.1:9001

@@ -145,7 +145,7 @@ def test_launch_env_drops_opencvs_qt_plugin_paths(monkeypatch):
 @pytest.mark.parametrize("display, remote", [
     ("localhost:13.0", True),    # ssh -X hands out a TCP display on localhost
     ("air-tower:13.0", True),
-    ("10.0.0.5:0", True),
+    ("workstation.lan:0", True),
     (":0", False),
     (":0.0", False),
     ("unix:0", False),

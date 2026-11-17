@@ -334,7 +334,7 @@ if __name__ == "__main__":
         logger.warning("Kalibr detector not initialized - unsupported target type or missing configuration")
 
     # Initialize RealSense camera
-    robot = FrankaRPCClient("http://172.29.4.15:8000/RPC2")
+    robot = FrankaRPCClient()
     camera = RealSenseRecorder()
     if not camera.initialize():
         logger.error("Failed to initialize RealSense camera. Exiting.")

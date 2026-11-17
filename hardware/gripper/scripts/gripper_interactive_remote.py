@@ -3,7 +3,7 @@ import sys
 import termios
 import tty
 
-robot = FrankaRPCClient("http://10.42.0.175:9000/RPC2")
+robot = FrankaRPCClient()  # endpoint from ONTOUCH_ROBOT_URL
 
 def getch():
     """Get a single character from stdin without pressing Enter."""

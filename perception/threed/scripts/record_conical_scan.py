@@ -236,7 +236,7 @@ if __name__ == "__main__":
     output_dir = create_output_directory()
 
     # Initialize RealSense camera
-    robot = FrankaRPCClient("http://172.29.4.15:8000/RPC2")
+    robot = FrankaRPCClient()
     camera = RealSenseRecorder()
     if not camera.initialize():
         logger.error("Failed to initialize RealSense camera. Exiting.")

@@ -28,7 +28,7 @@ class RemoteDigitSensor(TactileSensorInterface):
     every get_frame() instead (one round trip per call).
 
     Usage:
-        sensor = RemoteDigitSensor(host="192.168.1.10", port=9100)
+        sensor = RemoteDigitSensor(host="<digit-host>", port=9100)
         sensor.connect()
         frame = sensor.get_frame()   # np.ndarray same as local DigitSensor
     """

@@ -691,8 +691,8 @@ class FCI:
     Can be used as a context manager to activate the Franka Control Interface (FCI).
     
     Example:
-        >>> with Desk.fci("192.168.1.100", "admin", "password", unlock=True) as desk:
-        ...     robot = Robot("192.168.1.100")
+        >>> with Desk.fci("<robot-ip>", "admin", "password", unlock=True) as desk:
+        ...     robot = Robot("<robot-ip>")
         ...     # Use robot for FCI control
     """
 
@@ -731,7 +731,7 @@ class GuidingMode:
     Can be used as a context manager to enable or disable guiding mode.
     
     Example:
-        >>> with Desk.guiding_mode("192.168.1.100", "admin", "password", unlock=True) as desk:
+        >>> with Desk.guiding_mode("<robot-ip>", "admin", "password", unlock=True) as desk:
         ...     # Robot is now in guiding mode - you can manually move it
         ...     input("Press enter to continue...")
     """

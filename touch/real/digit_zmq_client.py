@@ -35,7 +35,7 @@ class RemoteDigitSensor(TactileSensorInterface):
     Control (ping / get_serial / set_intensity): ZMQ REQ/REP on port+1.
 
     Usage:
-        sensor = RemoteDigitSensor(host="192.168.1.10", port=9100)
+        sensor = RemoteDigitSensor(host="<digit-host>", port=9100)
         sensor.connect()          # starts background SUB thread, waits for first frame
         frame = sensor.get_frame()
         sensor.disconnect()

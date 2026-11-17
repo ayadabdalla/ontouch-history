@@ -3,7 +3,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 CONTROL_INCREMENT = 0.1  # Amount to move joints per keypress
-robot = FrankaRPCClient("http://172.29.4.15:8000/RPC2")
+robot = FrankaRPCClient()
 
 # wait for a key press
 while True:

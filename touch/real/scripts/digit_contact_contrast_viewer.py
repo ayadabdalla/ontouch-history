@@ -17,7 +17,7 @@ Usage:
     python digit_contact_contrast_viewer.py --serial D20955 --serial D20956
 
     # remote, against digit_zmq_server.py
-    python digit_contact_contrast_viewer.py --remote 172.29.5.22:9100
+    python digit_contact_contrast_viewer.py --remote <digit-host>:9100
 
     # headless (dev container): writes the panel to a file VS Code can preview
     python digit_contact_contrast_viewer.py --serial D20955 --save /tmp/digit.png
