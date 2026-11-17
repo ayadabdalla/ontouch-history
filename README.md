@@ -37,7 +37,6 @@
 | 3D perception | SAM 3D Objects (object reconstruction from a single image), FoundationPose (6D pose tracking), ICP tracking, multi-view reconstruction |
 | Feature matching | RoMa and CoTracker |
 | Hardware | Orbbec and RealSense RGB-D cameras; Franka arm and gripper over XML-RPC |
-| Pipeline | Chains capture, segmentation, pose, and prediction steps |
 
 ## Getting started
 
